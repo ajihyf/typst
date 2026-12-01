@@ -16,10 +16,10 @@ use typst_library::layout::{
 };
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
-    AxisValue, DecoLine, FontAxis, FontFamily, FontInstance, FontStyle, FontVariant,
-    FontVariations, FontWeight, Glyph, Lang, Region, ShiftSettings, StandardAxes,
-    Tag as FontTag, TextEdgeBounds, TextElem, TextItem, families, features,
-    is_default_ignorable, language, variant,
+    DecoLine, FontAxis, FontFamily, FontInstance, FontStyle, FontVariant, FontVariations,
+    FontWeight, Glyph, Lang, Region, ShiftSettings, StandardAxes, Tag as FontTag,
+    TextEdgeBounds, TextElem, TextItem, families, features, is_default_ignorable,
+    language, variant,
 };
 use typst_library::visualize::FixedStroke;
 use typst_utils::SliceExt;
@@ -1546,32 +1546,33 @@ fn has_native_italic(font: &FontInstance) -> bool {
     font_has_native_italic(&info.axes, info.variant.style, font.variations())
 }
 
-/// Whether explicit user `text(variations: (wght: ...))` forced a variable font
-/// below its bold threshold.
+/// Whether explicit user `text(variations: (wght: ...))` requested a weight
+/// below the axis's bold threshold. Compares the unclamped user intent so an
+/// explicit bold request (e.g. `wght: 700`) on a narrow-range font (e.g.
+/// `wght` max `400`) is not mistaken for an intent to suppress bold synthesis.
 fn axes_explicitly_suppress_bold(axes: &[FontAxis], custom: &FontVariations) -> bool {
     let std_axes = StandardAxes::parse(axes);
     let Some(axis) = std_axes.wght else { return false };
     let Some(threshold) = wght_bold_threshold(axis) else { return false };
-    custom_variation_value(custom, StandardAxes::WGHT)
-        .is_some_and(|w| AxisValue(w).clamp(axis).0 < threshold)
+    custom_variation_value(custom, StandardAxes::WGHT).is_some_and(|w| w < threshold)
 }
 
 fn explicitly_suppresses_bold(font: &FontInstance, custom: &FontVariations) -> bool {
     axes_explicitly_suppress_bold(&font.font().info().axes, custom)
 }
 
-/// Whether explicit user `text(variations: (ital: 0 / slnt: 0))` forced a
-/// variable font back to upright.
+/// Whether explicit user `text(variations: (ital: 0 / slnt: 0))` requested an
+/// upright coordinate on a variable font with `ital`/`slnt`. Compares the
+/// unclamped user intent so explicit slanted requests on narrow-range axes are
+/// not mistaken for upright overrides.
 fn axes_explicitly_suppress_italic(axes: &[FontAxis], custom: &FontVariations) -> bool {
     let std_axes = StandardAxes::parse(axes);
-    let custom_ital = std_axes.ital.and_then(|axis| {
-        custom_variation_value(custom, StandardAxes::ITAL)
-            .map(|v| AxisValue(v).clamp(axis).0)
-    });
-    let custom_slnt = std_axes.slnt.and_then(|axis| {
-        custom_variation_value(custom, StandardAxes::SLNT)
-            .map(|v| AxisValue(v).clamp(axis).0)
-    });
+    let custom_ital = std_axes
+        .ital
+        .and_then(|_| custom_variation_value(custom, StandardAxes::ITAL));
+    let custom_slnt = std_axes
+        .slnt
+        .and_then(|_| custom_variation_value(custom, StandardAxes::SLNT));
     let suppressed_ital = custom_ital.is_some_and(|v| v < 0.5);
     let suppressed_slnt = custom_slnt.is_some_and(|v| v.abs() < 1.0);
     let requested_ital = custom_ital.is_some_and(|v| v >= 0.5);
@@ -2281,12 +2282,36 @@ mod tests {
             &vars(&[(StandardAxes::WGHT, 400.0)]),
         ));
 
-        // Limited `wght` axis (100..500): clamped at 500 -> lacks native bold even if 700 requested.
+        // Limited `wght` axis (100..500): clamped at 500 -> lacks native bold even if 700 requested,
+        // and explicit `wght: 700` intent must NOT suppress bold synthesis (whereas `wght: 400` does).
         let narrow_wght = [axis(StandardAxes::WGHT, 100.0, 400.0, 500.0)];
         assert!(!font_has_native_bold(
             &narrow_wght,
             FontWeight::REGULAR,
             &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &narrow_wght,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(axes_explicitly_suppress_bold(
+            &narrow_wght,
+            &vars(&[(StandardAxes::WGHT, 400.0)]),
+        ));
+        // Narrow axis capped at 400 (e.g. macOS SF Rail Numeric) behaves identically.
+        let capped_400 = [axis(StandardAxes::WGHT, 100.0, 400.0, 400.0)];
+        assert!(!font_has_native_bold(
+            &capped_400,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &capped_400,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(axes_explicitly_suppress_bold(
+            &capped_400,
+            &vars(&[(StandardAxes::WGHT, 400.0)]),
         ));
 
         // Legacy AAT multiplicative `wght` axis (e.g. macOS Skia: 0.48..3.2, def=1.0, Bold=1.95, Black=3.2).
