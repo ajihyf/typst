@@ -26,8 +26,9 @@ use typst_library::model::{
 };
 use typst_library::routines::Arenas;
 use typst_library::text::{
-    HighlightElem, LinebreakElem, OverlineElem, RawElem, RawLine, SmallcapsElem,
-    SpaceElem, StrikeElem, SubElem, SuperElem, UnderlineElem,
+    EmphasisMarkElem, EmphasisMarkStyle, HighlightElem, Lang, LinebreakElem,
+    OverlineElem, RawElem, RawLine, SmallcapsElem, SpaceElem, StrikeElem, SubElem,
+    SuperElem, TextElem, UnderlineElem,
 };
 use typst_library::visualize::{Color, ImageElem};
 use typst_syntax::Span;
@@ -75,6 +76,7 @@ pub fn register(rules: &mut NativeRuleMap) {
     rules.register(Html, OVERLINE_RULE);
     rules.register(Html, STRIKE_RULE);
     rules.register(Html, HIGHLIGHT_RULE);
+    rules.register(Html, EMPHASIS_MARK_RULE);
     rules.register(Html, SMALLCAPS_RULE);
     rules.register(Html, RAW_RULE);
     rules.register(Html, RAW_LINE_RULE);
@@ -714,6 +716,36 @@ const STRIKE_RULE: ShowFn<StrikeElem> =
 
 const HIGHLIGHT_RULE: ShowFn<HighlightElem> =
     |elem, _, _| Ok(HtmlElem::new(tag::mark).with_body(Some(elem.body.clone())).pack());
+
+const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, _, styles| {
+    let lang = styles.get(TextElem::lang);
+    let style = elem.style.get(styles);
+    let mut props = css::Properties::new();
+    let style_css = match style {
+        Smart::Custom(None) => "none",
+        Smart::Custom(Some(style)) => style.to_css(),
+        Smart::Auto => EmphasisMarkStyle::default_for(lang).to_css(),
+    };
+    props.push("text-emphasis-style", style_css);
+    if !matches!(style, Smart::Custom(None)) {
+        let raw_pos = elem.position.get(styles);
+        let pos =
+            raw_pos.unwrap_or_else(|| EmphasisMarkStyle::default_position_for(lang));
+        if raw_pos.is_custom() || lang == Lang::CHINESE {
+            props.push(
+                "text-emphasis-position",
+                match pos {
+                    OuterVAlignment::Top => "over right",
+                    OuterVAlignment::Bottom => "under right",
+                },
+            );
+        }
+    }
+    Ok(HtmlElem::new(tag::span)
+        .with_css(props)
+        .with_body(Some(elem.body.clone()))
+        .pack())
+};
 
 const SMALLCAPS_RULE: ShowFn<SmallcapsElem> = |elem, _, styles| {
     let variant = if elem.all.get(styles) { "all-small-caps" } else { "small-caps" };

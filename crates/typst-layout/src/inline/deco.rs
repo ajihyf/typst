@@ -1,15 +1,21 @@
 use kurbo::{BezPath, Line, ParamCurve};
 use rustc_hash::FxHashMap;
 use ttf_parser::{GlyphId, OutlineBuilder};
-use typst_library::layout::{Abs, Em, Frame, FrameItem, HideElem, Point, Size};
-use typst_library::text::{
-    BottomEdge, DecoLine, Decoration, FontInstance, Glyph, TextEdgeBounds, TextElem,
-    TextItem, TopEdge,
+use typst_library::foundations::Smart;
+use typst_library::layout::{
+    Abs, Em, Frame, FrameItem, HideElem, OuterVAlignment, Point, Size,
 };
-use typst_library::visualize::{FixedStroke, Geometry};
+use typst_library::text::{
+    BottomEdge, DecoLine, Decoration, EmphasisMarkStyle, FontInstance, Glyph,
+    TextEdgeBounds, TextElem, TextItem, TopEdge,
+};
+use typst_library::visualize::{
+    Curve, FillRule, FixedStroke, Geometry, LineJoin, Paint, Shape,
+};
 use typst_syntax::Span;
 use typst_utils::{Numeric, SliceExt};
 use unicode_script::{Script, UnicodeScript};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::Line as InlineLine;
 use super::collect::Item;
@@ -29,6 +35,28 @@ const CJK_UNDERLINE_CLEARANCE_GAP: Em = Em::new(0.05);
 /// against pathologically thin `post.underlineThickness` metrics (such as
 /// `0.02em` in macOS Songti/STSong/Kaiti/STHeiti).
 const CJK_UNDERLINE_THICKNESS_MIN: Em = Em::new(0.05);
+
+/// Default downward offset from the glyph baseline to the top edge of a
+/// bottom emphasis mark (aligned with GB/T 15834 emphasis dots).
+const EMPHASIS_MARK_BOTTOM_TOP_OFFSET: Em = Em::new(0.34);
+
+/// Default upward distance from the glyph baseline to the bottom edge of a top
+/// emphasis mark (clearing both CJK top bounds and Latin ascenders).
+const EMPHASIS_MARK_TOP_BOTTOM_OFFSET: Em = Em::new(1.02);
+
+/// Minimum clearance between an active underline's bottom edge and a bottom
+/// emphasis mark's top edge (W3C CLREQ line-first, dot-below stacking), or
+/// symmetrically between an overline's top edge and a top emphasis mark.
+const EMPHASIS_MARK_LINE_CLEARANCE: Em = Em::new(0.11);
+
+const EMPHASIS_DOT_RADIUS: Em = Em::new(0.068);
+const EMPHASIS_OPEN_DOT_STROKE: Em = Em::new(0.028);
+const EMPHASIS_CIRCLE_RADIUS: Em = Em::new(0.115);
+const EMPHASIS_OPEN_CIRCLE_RADIUS: Em = Em::new(0.105);
+const EMPHASIS_OPEN_CIRCLE_STROKE: Em = Em::new(0.032);
+const EMPHASIS_SESAME_WIDTH: Em = Em::new(0.16);
+const EMPHASIS_SESAME_HEIGHT: Em = Em::new(0.24);
+const EMPHASIS_OPEN_SESAME_STROKE: Em = Em::new(0.026);
 
 /// Lookup key identifying one underline decoration on a glyph group within a line.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -771,6 +799,405 @@ fn determine_edges(
     }
 
     (top, bottom)
+}
+
+#[derive(Debug, Copy, Clone)]
+struct ResolvedEmphasisMark<'a> {
+    style: EmphasisMarkStyle,
+    offset: Smart<Abs>,
+    fill: &'a Smart<Paint>,
+}
+
+struct EmphasisMarkShapeSpec {
+    shape: Shape,
+    size: Size,
+    outer_half_h: Abs,
+}
+
+fn count_alphanumeric_graphemes(slice: &str) -> usize {
+    slice
+        .graphemes(true)
+        .filter(|g| g.chars().next().is_some_and(char::is_alphanumeric))
+        .count()
+}
+
+fn build_sesame_curve(width: Abs, height: Abs) -> Curve {
+    let p = |fx: f64, fy: f64| Point::new(width * fx, height * fy);
+    let mut curve = Curve::new();
+    curve.move_(p(0.15, 0.06));
+    curve.cubic(p(0.72, 0.04), p(1.00, 0.56), p(0.84, 0.88));
+    curve.cubic(p(0.68, 1.04), p(0.24, 0.96), p(0.14, 0.68));
+    curve.cubic(p(0.06, 0.44), p(0.02, 0.20), p(0.15, 0.06));
+    curve.close();
+    curve
+}
+
+fn build_emphasis_mark_shape(
+    style: EmphasisMarkStyle,
+    text_size: Abs,
+    paint: Paint,
+) -> EmphasisMarkShapeSpec {
+    match style {
+        EmphasisMarkStyle::Dot => {
+            let radius = EMPHASIS_DOT_RADIUS.at(text_size);
+            let size = Size::splat(radius * 2.0);
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(Curve::ellipse(size)),
+                    fill: Some(paint),
+                    fill_rule: FillRule::NonZero,
+                    stroke: None,
+                },
+                size,
+                outer_half_h: radius,
+            }
+        }
+        EmphasisMarkStyle::OpenDot => {
+            let radius = EMPHASIS_DOT_RADIUS.at(text_size);
+            let stroke_w = EMPHASIS_OPEN_DOT_STROKE.at(text_size);
+            let size = Size::splat(radius * 2.0);
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(Curve::ellipse(size)),
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(FixedStroke::from_pair(paint, stroke_w)),
+                },
+                size,
+                outer_half_h: radius + stroke_w / 2.0,
+            }
+        }
+        EmphasisMarkStyle::Circle => {
+            let radius = EMPHASIS_CIRCLE_RADIUS.at(text_size);
+            let size = Size::splat(radius * 2.0);
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(Curve::ellipse(size)),
+                    fill: Some(paint),
+                    fill_rule: FillRule::NonZero,
+                    stroke: None,
+                },
+                size,
+                outer_half_h: radius,
+            }
+        }
+        EmphasisMarkStyle::OpenCircle => {
+            let radius = EMPHASIS_OPEN_CIRCLE_RADIUS.at(text_size);
+            let stroke_w = EMPHASIS_OPEN_CIRCLE_STROKE.at(text_size);
+            let size = Size::splat(radius * 2.0);
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(Curve::ellipse(size)),
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(FixedStroke::from_pair(paint, stroke_w)),
+                },
+                size,
+                outer_half_h: radius + stroke_w / 2.0,
+            }
+        }
+        EmphasisMarkStyle::Sesame => {
+            let width = EMPHASIS_SESAME_WIDTH.at(text_size);
+            let height = EMPHASIS_SESAME_HEIGHT.at(text_size);
+            let size = Size::new(width, height);
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(build_sesame_curve(width, height)),
+                    fill: Some(paint),
+                    fill_rule: FillRule::NonZero,
+                    stroke: None,
+                },
+                size,
+                outer_half_h: height / 2.0,
+            }
+        }
+        EmphasisMarkStyle::OpenSesame => {
+            let width = EMPHASIS_SESAME_WIDTH.at(text_size);
+            let height = EMPHASIS_SESAME_HEIGHT.at(text_size);
+            let stroke_w = EMPHASIS_OPEN_SESAME_STROKE.at(text_size);
+            let size = Size::new(width, height);
+            let mut stroke = FixedStroke::from_pair(paint, stroke_w);
+            stroke.join = LineJoin::Round;
+            EmphasisMarkShapeSpec {
+                shape: Shape {
+                    geometry: Geometry::Curve(build_sesame_curve(width, height)),
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(stroke),
+                },
+                size,
+                outer_half_h: height / 2.0 + stroke_w / 2.0,
+            }
+        }
+    }
+}
+
+fn resolve_active_emphasis_marks<'a>(
+    decos: &'a [Decoration],
+    text: &TextItem,
+) -> (Option<ResolvedEmphasisMark<'a>>, Option<ResolvedEmphasisMark<'a>>) {
+    let mut top: Option<ResolvedEmphasisMark<'a>> = None;
+    let mut bottom: Option<ResolvedEmphasisMark<'a>> = None;
+    for deco in decos {
+        let DecoLine::EmphasisMark { style, position, offset, fill } = &deco.line else {
+            continue;
+        };
+        match style {
+            Smart::Custom(None) => match position {
+                Smart::Auto => {
+                    top = None;
+                    bottom = None;
+                }
+                Smart::Custom(OuterVAlignment::Top) => top = None,
+                Smart::Custom(OuterVAlignment::Bottom) => bottom = None,
+            },
+            Smart::Auto | Smart::Custom(Some(_)) => {
+                let resolved_style = match style {
+                    Smart::Custom(Some(s)) => *s,
+                    Smart::Auto => EmphasisMarkStyle::default_for(text.lang),
+                    Smart::Custom(None) => unreachable!(),
+                };
+                let resolved_pos = position.unwrap_or_else(|| {
+                    EmphasisMarkStyle::default_position_for(text.lang)
+                });
+                let mark =
+                    ResolvedEmphasisMark { style: resolved_style, offset: *offset, fill };
+                match resolved_pos {
+                    OuterVAlignment::Top => top = Some(mark),
+                    OuterVAlignment::Bottom => bottom = Some(mark),
+                }
+            }
+        }
+    }
+    (top, bottom)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn max_drawn_underline_bottom(
+    decos: &[Decoration],
+    text: &TextItem,
+    width: Abs,
+    shift: Abs,
+    pos: Point,
+    underline_plan: Option<&LineUnderlinePlan>,
+    item_idx: usize,
+    group_idx: usize,
+) -> Option<Abs> {
+    let font_metrics = text.font.metrics();
+    let mut deepest: Option<Abs> = None;
+
+    for (deco_idx, deco) in decos.iter().enumerate() {
+        let DecoLine::Underline { stroke, offset, .. } = &deco.line else {
+            continue;
+        };
+        let resolved = underline_plan.and_then(|plan| {
+            plan.get(UnderlineEntryKey { item_idx, group_idx, deco_idx })
+        });
+        if underline_plan.is_some() && resolved.is_none() {
+            continue;
+        }
+
+        let (def_offset, def_thickness, start_ext, end_ext, y_comp) = match resolved {
+            Some(r) => {
+                (r.offset, r.thickness, r.start_extent, r.end_extent, r.y_compensation)
+            }
+            None => (
+                -font_metrics.underline.position.at(text.size),
+                font_metrics.underline.thickness.at(text.size),
+                deco.extent,
+                deco.extent,
+                Abs::zero(),
+            ),
+        };
+        if width + start_ext + end_ext <= Abs::zero() {
+            continue;
+        }
+
+        let ul_y = pos.y + offset.unwrap_or(def_offset) - shift + y_comp;
+        let ul_thickness = stroke.thickness.unwrap_or(def_thickness);
+        let ul_bottom = ul_y + ul_thickness / 2.0;
+        deepest = Some(deepest.map_or(ul_bottom, |prev| prev.max(ul_bottom)));
+    }
+
+    deepest
+}
+
+fn min_drawn_overline_top(
+    decos: &[Decoration],
+    text: &TextItem,
+    width: Abs,
+    shift: Abs,
+    pos: Point,
+) -> Option<Abs> {
+    let font_metrics = text.font.metrics();
+    let mut highest: Option<Abs> = None;
+
+    for deco in decos {
+        let DecoLine::Overline { stroke, offset, .. } = &deco.line else {
+            continue;
+        };
+        if width + 2.0 * deco.extent <= Abs::zero() {
+            continue;
+        }
+
+        let def_offset = -font_metrics.overline.position.at(text.size);
+        let def_thickness = font_metrics.overline.thickness.at(text.size);
+        let ov_y = pos.y + offset.unwrap_or(def_offset) - shift;
+        let ov_thickness = stroke.thickness.unwrap_or(def_thickness);
+        let ov_top = ov_y - ov_thickness / 2.0;
+        highest = Some(highest.map_or(ov_top, |prev| prev.min(ov_top)));
+    }
+
+    highest
+}
+
+fn emit_emphasis_mark_run(
+    frame: &mut Frame,
+    text: &TextItem,
+    pos: Point,
+    mark_center_y: Abs,
+    spec: &EmphasisMarkShapeSpec,
+) {
+    let origin_y = mark_center_y - spec.size.y / 2.0;
+    let half_w = spec.size.x / 2.0;
+
+    let glyphs = &text.glyphs;
+    let mut i = 0;
+    let mut cursor_x = Abs::zero();
+
+    while i < glyphs.len() {
+        let range = glyphs[i].range();
+        let cluster_start_x = cursor_x;
+        let first_glyph_id = glyphs[i].id;
+        let fallback_x_off = glyphs[i].x_offset.at(text.size);
+        let mut base_x_off: Option<Abs> = None;
+        let mut cluster_adv = Abs::zero();
+        let mut cluster_glyphs = 0usize;
+
+        while i < glyphs.len() && glyphs[i].range() == range {
+            let adv = glyphs[i].x_advance.at(text.size);
+            if base_x_off.is_none() && adv > Abs::zero() {
+                base_x_off = Some(glyphs[i].x_offset.at(text.size));
+            }
+            cluster_adv += adv;
+            cluster_glyphs += 1;
+            i += 1;
+        }
+        cursor_x += cluster_adv;
+
+        if cluster_adv <= Abs::zero() {
+            continue;
+        }
+        let Some(slice) = text.text.get(range) else {
+            continue;
+        };
+        let mark_count = count_alphanumeric_graphemes(slice);
+        if mark_count == 0 {
+            continue;
+        }
+
+        let x_off = base_x_off.unwrap_or(fallback_x_off);
+        let visual_w = if cluster_glyphs == 1 {
+            text.font
+                .x_advance(first_glyph_id)
+                .map_or(cluster_adv, |nat| nat.at(text.size).min(cluster_adv))
+        } else {
+            cluster_adv
+        };
+
+        if mark_count == 1 {
+            let center_x = pos.x + cluster_start_x + x_off + visual_w / 2.0;
+            frame.push(
+                Point::new(center_x - half_w, origin_y),
+                FrameItem::Shape(spec.shape.clone(), Span::detached()),
+            );
+        } else {
+            let count_f = mark_count as f64;
+            for k in 0..mark_count {
+                let frac = (k as f64 + 0.5) / count_f;
+                let center_x = pos.x + cluster_start_x + x_off + visual_w * frac;
+                frame.push(
+                    Point::new(center_x - half_w, origin_y),
+                    FrameItem::Shape(spec.shape.clone(), Span::detached()),
+                );
+            }
+        }
+    }
+}
+
+/// Add per-cluster emphasis marks to a single run of shaped text, coordinating
+/// bottom marks below any active underline (W3C CLREQ line-first, dot-below)
+/// and top marks above any active overline.
+#[allow(clippy::too_many_arguments)]
+pub fn decorate_emphasis_marks(
+    frame: &mut Frame,
+    decos: &[Decoration],
+    text: &TextItem,
+    width: Abs,
+    shift: Abs,
+    y_compensation: Abs,
+    pos: Point,
+    underline_plan: Option<&LineUnderlinePlan>,
+    item_idx: usize,
+    group_idx: usize,
+) {
+    if text.glyphs.is_empty() {
+        return;
+    }
+    let (top_mark, bottom_mark) = resolve_active_emphasis_marks(decos, text);
+    if top_mark.is_none() && bottom_mark.is_none() {
+        return;
+    }
+
+    let glyph_baseline_y = pos.y + y_compensation;
+
+    if let Some(mark) = bottom_mark {
+        let paint = mark.fill.clone().unwrap_or_else(|| text.fill.as_decoration());
+        let spec = build_emphasis_mark_shape(mark.style, text.size, paint);
+        let center_y = match mark.offset {
+            Smart::Custom(explicit) => glyph_baseline_y + explicit,
+            Smart::Auto => {
+                let base_top =
+                    glyph_baseline_y + EMPHASIS_MARK_BOTTOM_TOP_OFFSET.at(text.size);
+                let mark_top = match max_drawn_underline_bottom(
+                    decos,
+                    text,
+                    width,
+                    shift,
+                    pos,
+                    underline_plan,
+                    item_idx,
+                    group_idx,
+                ) {
+                    Some(ul_bottom) => base_top
+                        .max(ul_bottom + EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
+                    None => base_top,
+                };
+                mark_top + spec.outer_half_h
+            }
+        };
+        emit_emphasis_mark_run(frame, text, pos, center_y, &spec);
+    }
+
+    if let Some(mark) = top_mark {
+        let paint = mark.fill.clone().unwrap_or_else(|| text.fill.as_decoration());
+        let spec = build_emphasis_mark_shape(mark.style, text.size, paint);
+        let center_y = match mark.offset {
+            Smart::Custom(explicit) => glyph_baseline_y + explicit,
+            Smart::Auto => {
+                let base_bottom =
+                    glyph_baseline_y - EMPHASIS_MARK_TOP_BOTTOM_OFFSET.at(text.size);
+                let mark_bottom =
+                    match min_drawn_overline_top(decos, text, width, shift, pos) {
+                        Some(ov_top) => base_bottom
+                            .min(ov_top - EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
+                        None => base_bottom,
+                    };
+                mark_bottom - spec.outer_half_h
+            }
+        };
+        emit_emphasis_mark_run(frame, text, pos, center_y, &spec);
+    }
 }
 
 /// Builds a kurbo [`BezPath`] for a glyph.
@@ -2169,5 +2596,534 @@ mod tests {
             );
             assert!((segs[0].y - segs[1].y).abs() < 1e-3);
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CurveMark {
+        center_x: f64,
+        center_y: f64,
+        top_y: f64,
+        bottom_y: f64,
+        width: f64,
+        height: f64,
+        fill: Option<Paint>,
+        stroke_paint: Option<Paint>,
+        skewed: bool,
+    }
+
+    fn collect_curve_marks(
+        frame: &Frame,
+        origin: Point,
+        inherited_skew: bool,
+        out: &mut Vec<CurveMark>,
+    ) {
+        for (pos, item) in frame.items() {
+            let next = origin + *pos;
+            match item {
+                FrameItem::Group(group) => {
+                    let next_skew =
+                        inherited_skew || group.transform.kx.get().abs() > 0.1;
+                    collect_curve_marks(&group.frame, next, next_skew, out);
+                }
+                FrameItem::Shape(shape, _) => {
+                    if let Geometry::Curve(curve) = &shape.geometry {
+                        let bbox = curve.bbox(shape.stroke.as_ref());
+                        let min_x = next.x.to_pt() + bbox.min.x.to_pt();
+                        let max_x = next.x.to_pt() + bbox.max.x.to_pt();
+                        let min_y = next.y.to_pt() + bbox.min.y.to_pt();
+                        let max_y = next.y.to_pt() + bbox.max.y.to_pt();
+                        out.push(CurveMark {
+                            center_x: (min_x + max_x) / 2.0,
+                            center_y: (min_y + max_y) / 2.0,
+                            top_y: min_y,
+                            bottom_y: max_y,
+                            width: max_x - min_x,
+                            height: max_y - min_y,
+                            fill: shape.fill.clone(),
+                            stroke_paint: shape.stroke.as_ref().map(|s| s.paint.clone()),
+                            skewed: inherited_skew,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn default_emphasis_deco() -> Decoration {
+        Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Auto,
+                position: Smart::Auto,
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        }
+    }
+
+    #[test]
+    fn emphasis_mark_language_defaults_styles_filtering_and_fill_override() {
+        let world = DecoTestWorld::new();
+
+        // 1) zh default -> bottom filled dots; skips punctuation and spaces.
+        let red = Color::from_u8(0xCC, 0x00, 0x00, 0xFF);
+        let zh_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            Some(red.clone()),
+            vec![default_emphasis_deco()],
+            false,
+        );
+        let run = shape_run(&world, 0, "A, 2g!", StyleChain::new(&zh_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A, 2g!", vec![Item::Text(run)]);
+        let baseline = frame.baseline().to_pt();
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert_eq!(
+            marks.len(),
+            3,
+            "expected 3 marks for A, 2, g (skipping , space !): {marks:?}"
+        );
+        for m in &marks {
+            assert!(
+                (m.top_y - (baseline + 0.34 * 12.0)).abs() < 0.05,
+                "zh bottom dot top expected at baseline + 0.34em ({:.2}pt), got {:.2}pt",
+                baseline + 0.34 * 12.0,
+                m.top_y
+            );
+            assert!(m.fill.is_some() && m.stroke_paint.is_none());
+            assert_eq!(m.fill, Some(Paint::Solid(red.clone())));
+        }
+
+        // 2) ja default -> top filled sesame; en default -> top filled dot.
+        for (lang, expect_sesame) in [(Lang::JAPANESE, true), (Lang::ENGLISH, false)] {
+            let styles = make_styles(
+                vec![FontFamily::new("Libertinus Serif")],
+                12.0,
+                400,
+                None,
+                vec![default_emphasis_deco()],
+                false,
+            );
+            let mut run =
+                shape_run(&world, 0, "ab", StyleChain::new(&styles), Em::zero());
+            run.lang = lang;
+            let (frame, _) = commit_items(&world, "ab", vec![Item::Text(run)]);
+            let baseline = frame.baseline().to_pt();
+            let mut marks = Vec::new();
+            collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+            assert_eq!(marks.len(), 2);
+            for m in &marks {
+                assert!(
+                    (m.bottom_y - (baseline - 1.02 * 12.0)).abs() < 0.12,
+                    "top mark bottom expected near baseline - 1.02em: {m:?} (baseline={baseline})"
+                );
+                if expect_sesame {
+                    assert!(
+                        m.height > m.width * 1.2,
+                        "sesame should be taller than wide: {m:?}"
+                    );
+                } else {
+                    assert!(
+                        (m.height - m.width).abs() < 0.05,
+                        "dot should be circular: {m:?}"
+                    );
+                }
+            }
+        }
+
+        // 3) All 6 styles (filled vs open), explicit fill, and explicit offset.
+        let blue = Paint::Solid(Color::from_u8(0x00, 0x33, 0xE6, 0xFF));
+        for (style, is_open) in [
+            (EmphasisMarkStyle::Dot, false),
+            (EmphasisMarkStyle::OpenDot, true),
+            (EmphasisMarkStyle::Circle, false),
+            (EmphasisMarkStyle::OpenCircle, true),
+            (EmphasisMarkStyle::Sesame, false),
+            (EmphasisMarkStyle::OpenSesame, true),
+        ] {
+            let deco = Decoration {
+                line: DecoLine::EmphasisMark {
+                    style: Smart::Custom(Some(style)),
+                    position: Smart::Custom(OuterVAlignment::Bottom),
+                    offset: Smart::Custom(Abs::pt(6.0)),
+                    fill: Smart::Custom(blue.clone()),
+                },
+                extent: Abs::zero(),
+            };
+            let styles = make_styles(
+                vec![FontFamily::new("Libertinus Serif")],
+                12.0,
+                400,
+                None,
+                vec![deco],
+                false,
+            );
+            let run = shape_run(&world, 0, "X", StyleChain::new(&styles), Em::zero());
+            let (frame, _) = commit_items(&world, "X", vec![Item::Text(run)]);
+            let baseline = frame.baseline().to_pt();
+            let mut marks = Vec::new();
+            collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+            assert_eq!(marks.len(), 1, "style={style:?}");
+            let m = &marks[0];
+            assert!(
+                (m.center_y - (baseline + 6.0)).abs() < 0.15,
+                "explicit offset 6pt center mismatch for {style:?}: got {:.2} vs {:.2}",
+                m.center_y,
+                baseline + 6.0
+            );
+            if is_open {
+                assert!(m.fill.is_none() && m.stroke_paint.as_ref() == Some(&blue));
+            } else {
+                assert!(m.fill.as_ref() == Some(&blue) && m.stroke_paint.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn emphasis_mark_nesting_suppression_dual_position_and_unskewed_italic() {
+        let world = DecoTestWorld::new();
+        let dot_bottom = default_emphasis_deco();
+        let open_circle_bottom = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::OpenCircle)),
+                position: Smart::Custom(OuterVAlignment::Bottom),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+        let sesame_top = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::Sesame)),
+                position: Smart::Custom(OuterVAlignment::Top),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+
+        // Nested same-position overrides instead of double-drawing.
+        let nested_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_bottom.clone(), open_circle_bottom.clone()],
+            false,
+        );
+        let run = shape_run(&world, 0, "A", StyleChain::new(&nested_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A", vec![Item::Text(run)]);
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].stroke_paint.is_some() && marks[0].fill.is_none());
+
+        // Dual top + bottom renders both; suppressing only bottom keeps top.
+        let dual_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_bottom.clone(), sesame_top.clone()],
+            false,
+        );
+        let run = shape_run(&world, 0, "A", StyleChain::new(&dual_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A", vec![Item::Text(run)]);
+        let mut dual_marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut dual_marks);
+        assert_eq!(dual_marks.len(), 2);
+
+        let clear_bottom = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(None),
+                position: Smart::Custom(OuterVAlignment::Bottom),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+        let partial_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_bottom.clone(), sesame_top.clone(), clear_bottom],
+            false,
+        );
+        let run = shape_run(&world, 0, "A", StyleChain::new(&partial_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A", vec![Item::Text(run)]);
+        let mut partial_marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut partial_marks);
+        assert_eq!(partial_marks.len(), 1);
+        assert!(partial_marks[0].center_y < frame.baseline().to_pt());
+
+        // Full suppression clears both top and bottom; re-enabling inside works.
+        let clear_all_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_bottom.clone(), sesame_top, Decoration::suppress_emphasis_mark()],
+            false,
+        );
+        let run =
+            shape_run(&world, 0, "A", StyleChain::new(&clear_all_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A", vec![Item::Text(run)]);
+        let mut empty_marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut empty_marks);
+        assert!(empty_marks.is_empty());
+
+        // Synthetic italic skew must not skew emphasis marks.
+        let mut italic_styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![dot_bottom],
+            false,
+        );
+        italic_styles.set(TextElem::style, typst_library::text::FontStyle::Italic);
+        italic_styles
+            .set(TextElem::synthesize, typst_library::text::TextSynthesize::AUTO);
+        let run = shape_run(&world, 0, "中", StyleChain::new(&italic_styles), Em::zero());
+        let (frame, _) = commit_items(&world, "中", vec![Item::Text(run)]);
+        let mut italic_marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut italic_marks);
+        assert_eq!(italic_marks.len(), 1);
+        assert!(
+            !italic_marks[0].skewed,
+            "emphasis marks must never inherit synthetic italic skew"
+        );
+    }
+
+    #[test]
+    fn emphasis_mark_coordinates_clreq_underlines_ignores_strike_and_coordinates_overlines()
+     {
+        let world = DecoTestWorld::new();
+
+        // 1) CLREQ line-first, dot-below across unified mixed-size underline span
+        //    (12pt dotted run next to 24pt sibling inside one #underline).
+        let ul_deco = default_underline_deco();
+        let dot_deco = default_emphasis_deco();
+        let s12 = make_styles(
+            vec![FontFamily::new("MockSongti"), FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![ul_deco.clone(), dot_deco.clone()],
+            false,
+        );
+        let s24 = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            24.0,
+            400,
+            None,
+            vec![ul_deco.clone()],
+            false,
+        );
+        let r1 = shape_run(&world, 0, "中A", StyleChain::new(&s12), Em::zero());
+        let r2 = shape_run(&world, "中A".len(), "文", StyleChain::new(&s24), Em::zero());
+        let (frame, segs) =
+            commit_items(&world, "中A文", vec![Item::Text(r1), Item::Text(r2)]);
+        let ul_bottom = segs
+            .iter()
+            .map(|s| s.y + s.thickness / 2.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert_eq!(marks.len(), 2, "expected 2 dots for 中A: {marks:?}");
+        assert!(
+            (marks[0].top_y - marks[1].top_y).abs() < 0.02,
+            "mixed CJK+Latin dots must share one horizontal line: {marks:?}"
+        );
+        assert!(
+            marks[0].top_y >= ul_bottom + 0.11 * 12.0 - 0.02,
+            "CLREQ: dot top ({:.2}pt) must clear 24pt unified underline bottom ({ul_bottom:.2}pt) by 0.11em",
+            marks[0].top_y
+        );
+
+        // 2) Strikethrough with large downward offset must NOT displace bottom dots.
+        let strike_deco = Decoration {
+            line: DecoLine::Strikethrough {
+                stroke: Stroke {
+                    thickness: Smart::Custom(Abs::pt(1.0)),
+                    ..Stroke::default()
+                },
+                offset: Smart::Custom(Abs::pt(18.0)),
+                background: false,
+            },
+            extent: Abs::zero(),
+        };
+        let plain_styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![dot_deco.clone()],
+            false,
+        );
+        let struck_styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![strike_deco, dot_deco.clone()],
+            false,
+        );
+        let (f_plain, _) = commit_items(
+            &world,
+            "中",
+            vec![Item::Text(shape_run(
+                &world,
+                0,
+                "中",
+                StyleChain::new(&plain_styles),
+                Em::zero(),
+            ))],
+        );
+        let (f_struck, _) = commit_items(
+            &world,
+            "中",
+            vec![Item::Text(shape_run(
+                &world,
+                0,
+                "中",
+                StyleChain::new(&struck_styles),
+                Em::zero(),
+            ))],
+        );
+        let (mut m_plain, mut m_struck) = (Vec::new(), Vec::new());
+        collect_curve_marks(&f_plain, Point::zero(), false, &mut m_plain);
+        collect_curve_marks(&f_struck, Point::zero(), false, &mut m_struck);
+        assert_eq!(m_plain.len(), 1);
+        assert_eq!(m_struck.len(), 1);
+        assert!(
+            ((m_struck[0].top_y - f_struck.baseline().to_pt())
+                - (m_plain[0].top_y - f_plain.baseline().to_pt()))
+            .abs()
+                < 0.02,
+            "strikethrough must never displace emphasis marks"
+        );
+
+        // 3) Top emphasis mark clears active overline above it.
+        let ov_deco = Decoration {
+            line: DecoLine::Overline {
+                stroke: Stroke {
+                    thickness: Smart::Custom(Abs::pt(2.0)),
+                    ..Stroke::default()
+                },
+                offset: Smart::Custom(Abs::pt(-14.0)),
+                evade: false,
+                background: false,
+            },
+            extent: Abs::zero(),
+        };
+        let top_dot = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::Dot)),
+                position: Smart::Custom(OuterVAlignment::Top),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+        let ov_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![ov_deco, top_dot],
+            false,
+        );
+        let (f_ov, ov_segs) = commit_items(
+            &world,
+            "A",
+            vec![Item::Text(shape_run(
+                &world,
+                0,
+                "A",
+                StyleChain::new(&ov_styles),
+                Em::zero(),
+            ))],
+        );
+        let ov_top = ov_segs[0].y - ov_segs[0].thickness / 2.0;
+        let mut ov_marks = Vec::new();
+        collect_curve_marks(&f_ov, Point::zero(), false, &mut ov_marks);
+        assert_eq!(ov_marks.len(), 1);
+        assert!(
+            ov_marks[0].bottom_y <= ov_top - 0.11 * 12.0 + 0.02,
+            "top emphasis mark bottom ({:.2}pt) must clear overline top ({ov_top:.2}pt) by 0.11em",
+            ov_marks[0].bottom_y
+        );
+    }
+
+    #[test]
+    fn emphasis_mark_handles_cjk_latin_spacing_ligatures_and_zero_advance_combining_groups()
+     {
+        let world = DecoTestWorld::new();
+        let dot_deco = default_emphasis_deco();
+        let styles = make_styles(
+            vec![FontFamily::new("MockSongti"), FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_deco],
+            false,
+        );
+
+        // 1) CJK-Latin spacing (`x_offset = +0.25em`, `x_advance = 1.25em`, natural `1.0em`)
+        //    must center the dot under the glyph body `[0.25em, 1.25em]` -> `0.75em`.
+        let mut run = shape_run(&world, 0, "中", StyleChain::new(&styles), Em::zero());
+        let g = &mut run.glyphs.to_mut()[0];
+        let nat = g.font.x_advance(g.glyph_id).unwrap().at(g.size).to_pt();
+        g.x_offset = Em::new(0.25);
+        g.x_advance += Em::new(0.25);
+        let (frame, _) = commit_items(&world, "中", vec![Item::Text(run)]);
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert_eq!(marks.len(), 1);
+        let expected_cx = 0.25 * 12.0 + nat / 2.0;
+        assert!(
+            (marks[0].center_x - expected_cx).abs() < 0.05,
+            "expected centered dot at {expected_cx:.2}pt, got {:.2}pt",
+            marks[0].center_x
+        );
+
+        // 2) Single ligature glyph covering 3 alphanumeric graphemes ("ffi") -> 3 evenly spaced dots.
+        let mut lig_run = shape_run(&world, 0, "f", StyleChain::new(&styles), Em::zero());
+        lig_run.text = "ffi";
+        lig_run.glyphs.to_mut()[0].range = 0..3;
+        let (lig_frame, _) = commit_items(&world, "ffi", vec![Item::Text(lig_run)]);
+        let mut lig_marks = Vec::new();
+        collect_curve_marks(&lig_frame, Point::zero(), false, &mut lig_marks);
+        assert_eq!(
+            lig_marks.len(),
+            3,
+            "3-letter ligature must emit 3 dots: {lig_marks:?}"
+        );
+
+        // 3) Zero-advance combining glyph split into a separate GPOS `y_offset` group
+        //    must NOT emit a duplicate dot.
+        let text = "e\u{0301}";
+        let mut comb_run =
+            shape_run(&world, 0, "e", StyleChain::new(&styles), Em::zero());
+        comb_run.text = text;
+        let mut base_glyph = comb_run.glyphs.all()[0].clone();
+        base_glyph.range = 0..text.len();
+        let mut mark_glyph = base_glyph.clone();
+        mark_glyph.x_advance = Em::zero();
+        mark_glyph.y_offset = Em::new(0.15);
+        comb_run.glyphs = Glyphs::from_vec(vec![base_glyph, mark_glyph]);
+        let (comb_frame, _) = commit_items(&world, text, vec![Item::Text(comb_run)]);
+        let mut comb_marks = Vec::new();
+        collect_curve_marks(&comb_frame, Point::zero(), false, &mut comb_marks);
+        assert_eq!(
+            comb_marks.len(),
+            1,
+            "zero-advance GPOS combining glyph group must not emit duplicate dot: {comb_marks:?}"
+        );
     }
 }

@@ -24,10 +24,10 @@ use typst_library::model::{
 };
 use typst_library::pdf::{ArtifactElem, ArtifactKind, AttachElem, PdfMarkerTag};
 use typst_library::text::{
-    DecoLine, Decoration, HighlightElem, ItalicToggle, LinebreakElem, LocalName,
-    OverlineElem, RawElem, RawLine, ScriptKind, ShiftSettings, Smallcaps, SmallcapsElem,
-    SmartQuoteElem, SmartQuotes, SpaceElem, StrikeElem, SubElem, SuperElem, TextElem,
-    TextSize, UnderlineElem, WeightDelta,
+    DecoLine, Decoration, EmphasisMarkElem, HighlightElem, ItalicToggle, LinebreakElem,
+    LocalName, OverlineElem, RawElem, RawLine, ScriptKind, ShiftSettings, Smallcaps,
+    SmallcapsElem, SmartQuoteElem, SmartQuotes, SpaceElem, StrikeElem, SubElem,
+    SuperElem, TextElem, TextSize, UnderlineElem, WeightDelta,
 };
 use typst_library::visualize::{
     CircleElem, CurveElem, EllipseElem, ImageElem, LineElem, PolygonElem, RectElem,
@@ -73,6 +73,7 @@ pub fn register(rules: &mut NativeRuleMap) {
     rules.register(Paged, OVERLINE_RULE);
     rules.register(Paged, STRIKE_RULE);
     rules.register(Paged, HIGHLIGHT_RULE);
+    rules.register(Paged, EMPHASIS_MARK_RULE);
     rules.register(Paged, SMALLCAPS_RULE);
     rules.register(Paged, RAW_RULE);
     rules.register(Paged, RAW_LINE_RULE);
@@ -385,7 +386,15 @@ const QUOTE_RULE: ShowFn<QuoteElem> = |elem, _, styles| {
 const FOOTNOTE_RULE: ShowFn<FootnoteElem> = |elem, engine, styles| {
     // The footnote number that links to the footnote entry.
     let link = elem.realize(engine, styles)?;
-    let sup = SuperElem::new(link).pack().spanned(elem.span());
+    let mut sup = SuperElem::new(link).pack().spanned(elem.span());
+    if styles.get_cloned(TextElem::deco).iter().any(|deco| {
+        matches!(
+            deco.line,
+            DecoLine::EmphasisMark { style: Smart::Auto | Smart::Custom(Some(_)), .. }
+        )
+    }) {
+        sup = sup.set(TextElem::deco, smallvec![Decoration::suppress_emphasis_mark()]);
+    }
     Ok(HElem::hole().clone() + PdfMarkerTag::Label(sup))
 };
 
@@ -634,6 +643,27 @@ const HIGHLIGHT_RULE: ShowFn<HighlightElem> = |elem, _, styles| {
                 radius: elem.radius.resolve(styles).unwrap_or_default(),
             },
             extent: elem.extent.resolve(styles),
+        }],
+    ))
+};
+
+const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, _, styles| {
+    let style = elem.style.get(styles);
+    let position = if matches!(style, Smart::Custom(None)) && !elem.position.is_set() {
+        Smart::Auto
+    } else {
+        elem.position.get(styles)
+    };
+    Ok(elem.body.clone().set(
+        TextElem::deco,
+        smallvec![Decoration {
+            line: DecoLine::EmphasisMark {
+                style,
+                position,
+                offset: elem.offset.resolve(styles),
+                fill: elem.fill.get_cloned(styles),
+            },
+            extent: Abs::zero(),
         }],
     ))
 };

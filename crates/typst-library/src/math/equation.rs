@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 
 use codex::styling::MathVariant;
 use ecow::EcoString;
+use smallvec::smallvec;
 use typst_utils::NonZeroExt;
 
 use crate::diag::SourceResult;
@@ -16,7 +17,8 @@ use crate::layout::{
 use crate::math::MathSize;
 use crate::model::{Numbering, Outlinable, ParLine, Refable, Supplement};
 use crate::text::{
-    FontFamily, FontList, FontWeight, LocalName, Locale, TextElem, TextSynthesize,
+    DecoLine, Decoration, FontFamily, FontList, FontWeight, LocalName, Locale, TextElem,
+    TextSynthesize,
 };
 
 /// A mathematical equation.
@@ -198,6 +200,17 @@ impl ShowSet for Packed<EquationElem> {
         }
         out.set(TextElem::weight, FontWeight::from_number(450));
         out.set(TextElem::synthesize, TextSynthesize::NONE);
+        if styles.get_cloned(TextElem::deco).iter().any(|deco| {
+            matches!(
+                deco.line,
+                DecoLine::EmphasisMark {
+                    style: Smart::Auto | Smart::Custom(Some(_)),
+                    ..
+                }
+            )
+        }) {
+            out.set(TextElem::deco, smallvec![Decoration::suppress_emphasis_mark()]);
+        }
         out.set(
             TextElem::font,
             FontList(vec![FontFamily::new("New Computer Modern Math")]),

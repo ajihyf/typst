@@ -26,7 +26,10 @@ use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
 
-use super::{Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey, decorate};
+use super::{
+    Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey, decorate,
+    decorate_emphasis_marks,
+};
 use crate::modifiers::FrameModifyText;
 
 const SHY: char = '\u{ad}';
@@ -382,7 +385,9 @@ impl<'a> ShapedText<'a> {
 
         let size = self.styles.resolve(TextElem::size);
         let shift = self.styles.resolve(TextElem::baseline);
+        let has_script_shift = self.styles.get(TextElem::shift_settings).is_some();
         let decos = self.styles.get_cloned(TextElem::deco);
+        let has_active_decos = decos.iter().any(|deco| !deco.is_emphasis_suppression());
         let fill = self.styles.get_ref(TextElem::fill);
         let stroke = self.styles.resolve(TextElem::stroke);
         let span_offset = self.styles.get(TextElem::span_offset);
@@ -408,7 +413,11 @@ impl<'a> ShapedText<'a> {
                 range.end = range.end.max(glyph.range.end);
             }
 
-            let pos = Point::new(offset, top + shift - y_offset.at(size));
+            let y_offset_abs = y_offset.at(size);
+            let script_y_offset =
+                if has_script_shift { y_offset_abs } else { Abs::zero() };
+            let y_compensation = y_offset_abs - script_y_offset;
+            let pos = Point::new(offset, top + shift - y_offset_abs);
             let glyphs: Vec<Glyph> = group
                 .iter()
                 .map(|shaped: &ShapedGlyph| {
@@ -522,14 +531,18 @@ impl<'a> ShapedText<'a> {
                 }
             };
 
-            if decos.is_empty() {
+            if !has_active_decos {
                 frame.push(pos, wrap_text(item));
             } else {
-                // Apply line decorations outside any synthetic italic skew
-                // group so underlines, overlines, strikethroughs, and
-                // highlights remain unskewed.
+                // Apply line decorations and emphasis marks outside any
+                // synthetic italic skew group so underlines, overlines,
+                // strikethroughs, highlights, and emphasis marks remain
+                // unskewed.
                 frame.push(pos, wrap_text(item.clone()));
                 for (deco_idx, deco) in decos.iter().enumerate() {
+                    if matches!(deco.line, DecoLine::EmphasisMark { .. }) {
+                        continue;
+                    }
                     let resolved_underline = underline_plan.and_then(|plan| {
                         plan.get(UnderlineEntryKey { item_idx, group_idx, deco_idx })
                     });
@@ -549,6 +562,18 @@ impl<'a> ShapedText<'a> {
                         resolved_underline,
                     );
                 }
+                decorate_emphasis_marks(
+                    &mut frame,
+                    &decos,
+                    &item,
+                    width,
+                    shift,
+                    y_compensation,
+                    pos,
+                    underline_plan,
+                    item_idx,
+                    group_idx,
+                );
             }
 
             offset += width;

@@ -1,7 +1,7 @@
-use crate::foundations::{Content, Smart, elem};
+use crate::foundations::{Cast, Content, Smart, elem};
 use crate::introspection::{Locatable, Tagged};
-use crate::layout::{Abs, Corners, Length, Rel, Sides};
-use crate::text::{BottomEdge, BottomEdgeMetric, TopEdge, TopEdgeMetric};
+use crate::layout::{Abs, Corners, Length, OuterVAlignment, Rel, Sides};
+use crate::text::{BottomEdge, BottomEdgeMetric, Lang, TopEdge, TopEdgeMetric};
 use crate::visualize::{Color, FixedStroke, Paint, Stroke};
 
 /// Underlines text.
@@ -282,17 +282,128 @@ pub struct HighlightElem {
     pub body: Content,
 }
 
+/// Adds emphasis marks (such as Chinese emphasis dots or Japanese sesame
+/// marks) beside each letter, digit, or ideograph in text.
+///
+/// = Example <example>
+/// ```example
+/// #set text(lang: "zh")
+/// 这是#emphasis-mark[重点]内容。
+/// ```
+#[elem(Locatable)]
+pub struct EmphasisMarkElem {
+    /// The style of the emphasis mark.
+    ///
+    /// - `{auto}` selects `"sesame"` for Japanese (`ja`) and `"dot"` for
+    ///   Chinese (`zh`) and other languages.
+    /// - `{none}` suppresses inherited emphasis marks on the wrapped content.
+    pub style: Smart<Option<EmphasisMarkStyle>>,
+
+    /// Where to place the emphasis mark relative to horizontal text.
+    ///
+    /// - `{auto}` places marks at `bottom` for Chinese (`zh`) and `top` for
+    ///   other languages.
+    pub position: Smart<OuterVAlignment>,
+
+    /// The vertical position of the mark's center relative to the baseline.
+    ///
+    /// Positive values move downward and negative values move upward. If set
+    /// to `{auto}`, places the mark below (or above) the text and
+    /// automatically clears active underlines on the same visual line when
+    /// positioned at `bottom` (following W3C CLREQ line-first, dot-below
+    /// stacking).
+    pub offset: Smart<Length>,
+
+    /// How to color the emphasis mark.
+    ///
+    /// If set to `{auto}`, inherits the text's fill color.
+    pub fill: Smart<Paint>,
+
+    /// The content to emphasize with marks.
+    #[required]
+    pub body: Content,
+}
+
+/// The visual style of a text emphasis mark.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Cast)]
+pub enum EmphasisMarkStyle {
+    /// A filled dot (standard Chinese GB/T 15834 emphasis dot).
+    Dot,
+    /// A hollow dot.
+    OpenDot,
+    /// A filled circle.
+    Circle,
+    /// A hollow circle.
+    OpenCircle,
+    /// A filled sesame dot (standard Japanese emphasis mark).
+    Sesame,
+    /// A hollow sesame dot.
+    OpenSesame,
+}
+
+impl EmphasisMarkStyle {
+    /// Resolves the default emphasis mark style for `lang`.
+    pub const fn default_for(lang: Lang) -> Self {
+        match lang {
+            Lang::JAPANESE => Self::Sesame,
+            _ => Self::Dot,
+        }
+    }
+
+    /// Resolves the default emphasis mark position for `lang`.
+    pub const fn default_position_for(lang: Lang) -> OuterVAlignment {
+        match lang {
+            Lang::CHINESE => OuterVAlignment::Bottom,
+            _ => OuterVAlignment::Top,
+        }
+    }
+
+    /// Returns the CSS `text-emphasis-style` keyword for this style.
+    pub const fn to_css(self) -> &'static str {
+        match self {
+            Self::Dot => "filled dot",
+            Self::OpenDot => "open dot",
+            Self::Circle => "filled circle",
+            Self::OpenCircle => "open circle",
+            Self::Sesame => "filled sesame",
+            Self::OpenSesame => "open sesame",
+        }
+    }
+}
+
 /// A text decoration.
 ///
-/// Can be positioned over, under, or on top of text, or highlight the text with
-/// a background.
+/// Can be positioned over, under, or on top of text, highlight the text with
+/// a background, or attach per-character emphasis marks.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Decoration {
     pub line: DecoLine,
     pub extent: Abs,
 }
 
-/// A kind of decorative line.
+impl Decoration {
+    /// Returns a decoration entry that suppresses inherited emphasis marks on
+    /// enclosed text (for example inside inline math or footnote markers).
+    pub const fn suppress_emphasis_mark() -> Self {
+        Self {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(None),
+                position: Smart::Auto,
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        }
+    }
+
+    /// Whether this decoration entry only suppresses inherited emphasis marks
+    /// without painting anything itself.
+    pub const fn is_emphasis_suppression(&self) -> bool {
+        matches!(self.line, DecoLine::EmphasisMark { style: Smart::Custom(None), .. })
+    }
+}
+
+/// A kind of decorative line or text emphasis mark.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 #[allow(clippy::large_enum_variant)]
 pub enum DecoLine {
@@ -319,5 +430,11 @@ pub enum DecoLine {
         top_edge: TopEdge,
         bottom_edge: BottomEdge,
         radius: Corners<Rel<Abs>>,
+    },
+    EmphasisMark {
+        style: Smart<Option<EmphasisMarkStyle>>,
+        position: Smart<OuterVAlignment>,
+        offset: Smart<Abs>,
+        fill: Smart<Paint>,
     },
 }
