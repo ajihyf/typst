@@ -460,13 +460,20 @@ mod emphasis_mark_tests {
             "surviving bottom blue color must be restored: {restored}"
         );
 
-        // Full `style: none` clears inherited bottom mark.
-        let (cleared, _) = compile_html(
-            r#"#emphasis-mark(position: bottom)[#emphasis-mark(style: none)[A]]"#,
+        // Full `style: none` clears inherited bottom mark, and re-enabling
+        // inside it must reset inherited CSS color and position to defaults.
+        let (re_enabled, _) = compile_html(
+            r#"#emphasis-mark(position: bottom, fill: red)[A #emphasis-mark(style: none)[B #emphasis-mark[C]] D]"#,
         );
         assert!(
-            cleared.contains("text-emphasis-style: none"),
-            "unqualified style: none must clear inherited mark in HTML: {cleared}"
+            re_enabled.contains("text-emphasis-style: none"),
+            "middle style: none must clear inherited mark in HTML: {re_enabled}"
+        );
+        assert!(
+            re_enabled.contains(
+                r#"style="text-emphasis-color: currentcolor; text-emphasis-position: over right; text-emphasis-style: filled dot">C</span>"#
+            ),
+            "innermost re-enabled English mark after style: none must reset color and position: {re_enabled}"
         );
     }
 

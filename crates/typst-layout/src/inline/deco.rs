@@ -4,8 +4,9 @@ use ttf_parser::{GlyphId, OutlineBuilder};
 use typst_library::foundations::Smart;
 use typst_library::layout::{Abs, Em, Frame, FrameItem, HideElem, Point, Size};
 use typst_library::text::{
-    BottomEdge, DecoLine, Decoration, EmphasisMarkStyle, FontInstance, Glyph,
-    TextEdgeBounds, TextElem, TextItem, TopEdge, resolve_active_emphasis_marks,
+    BottomEdge, BottomEdgeMetric, DecoLine, Decoration, EmphasisMarkStyle, FontInstance,
+    Glyph, TextEdgeBounds, TextElem, TextItem, TopEdge, TopEdgeMetric,
+    resolve_active_emphasis_marks,
 };
 use typst_library::visualize::{
     Curve, FillRule, FixedStroke, Geometry, LineJoin, Paint, Shape,
@@ -39,9 +40,14 @@ const CJK_UNDERLINE_THICKNESS_MIN: Em = Em::new(0.05);
 const EMPHASIS_MARK_BOTTOM_TOP_OFFSET: Em = Em::new(0.34);
 
 /// Default upward distance from the glyph baseline to the bottom edge of a top
-/// emphasis mark (clearing both CJK top bounds and Latin ascenders while
+/// emphasis mark (clearing typical CJK top bounds and Latin ascenders while
 /// staying below previous-line descenders at default paragraph leading).
 const EMPHASIS_MARK_TOP_BOTTOM_OFFSET: Em = Em::new(0.86);
+
+/// Minimum clearance above the tallest actual glyph ink top bound in a run
+/// when auto-positioning a top emphasis mark (prevents collisions with tall
+/// stacked diacritics such as Vietnamese `Ẳ`).
+const EMPHASIS_MARK_TOP_GLYPH_GAP: Em = Em::new(0.06);
 
 /// Minimum clearance between an active underline's bottom edge and a bottom
 /// emphasis mark's top edge (W3C CLREQ line-first, dot-below stacking), or
@@ -1092,8 +1098,20 @@ pub fn decorate_emphasis_marks(
         let center_y = match mark.offset {
             Smart::Custom(explicit) => glyph_baseline_y + explicit,
             Smart::Auto => {
-                let base_bottom =
-                    glyph_baseline_y - EMPHASIS_MARK_TOP_BOTTOM_OFFSET.at(text.size);
+                let mut max_glyph_top = Abs::zero();
+                for glyph in &text.glyphs {
+                    let (top_edge, _) = text.font.edges(
+                        TopEdge::Metric(TopEdgeMetric::Bounds),
+                        BottomEdge::Metric(BottomEdgeMetric::Bounds),
+                        text.size,
+                        TextEdgeBounds::Glyph(glyph.id),
+                    );
+                    max_glyph_top.set_max(top_edge);
+                }
+                let min_top_clearance = EMPHASIS_MARK_TOP_BOTTOM_OFFSET
+                    .at(text.size)
+                    .max(max_glyph_top + EMPHASIS_MARK_TOP_GLYPH_GAP.at(text.size));
+                let base_bottom = glyph_baseline_y - min_top_clearance;
                 let mark_bottom = match drawn_overline_top {
                     Some(ov_top) => base_bottom
                         .min(ov_top - EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
@@ -3145,6 +3163,47 @@ mod tests {
         assert!(
             marks.is_empty(),
             "out-of-range emphasis mark coordinate must be skipped safely, got {marks:?}"
+        );
+    }
+
+    #[test]
+    fn top_emphasis_mark_clears_tall_stacked_diacritic_glyph_bounds() {
+        let world = DecoTestWorld::new();
+        let top_dot = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::Dot)),
+                position: Smart::Custom(OuterVAlignment::Top),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+        let styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![top_dot],
+            false,
+        );
+        let run = shape_run(&world, 0, "Ẳ", StyleChain::new(&styles), Em::zero());
+        let glyph = &run.glyphs.all()[0];
+        let (glyph_top, _) = glyph.font.edges(
+            TopEdge::Metric(TopEdgeMetric::Bounds),
+            BottomEdge::Metric(BottomEdgeMetric::Bounds),
+            glyph.size,
+            TextEdgeBounds::Glyph(glyph.glyph_id),
+        );
+        let (frame, _) = commit_items(&world, "Ẳ", vec![Item::Text(run)]);
+        let baseline = frame.baseline().to_pt();
+        let glyph_top_y = baseline - glyph_top.to_pt();
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert_eq!(marks.len(), 1);
+        assert!(
+            marks[0].bottom_y <= glyph_top_y - 0.05 * 12.0,
+            "top emphasis mark bottom ({:.2}pt) must clear tall stacked diacritic 'Ẳ' top ({glyph_top_y:.2}pt)",
+            marks[0].bottom_y
         );
     }
 }

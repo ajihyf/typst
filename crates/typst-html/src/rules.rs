@@ -777,6 +777,12 @@ const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, engine, styles| {
     }
 
     let mut css = css::Properties::build((engine, elem.span()));
+    let had_ancestor_emphasis = existing
+        .iter()
+        .any(|d| matches!(d.line, DecoLine::EmphasisMark { .. }));
+    let had_ancestor_custom_fill = existing
+        .iter()
+        .any(|d| matches!(d.line, DecoLine::EmphasisMark { fill: Smart::Custom(_), .. }));
     match after {
         None => {
             css.push("text-emphasis-style", "none");
@@ -788,15 +794,14 @@ const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, engine, styles| {
                     css.push("text-emphasis-color", paint);
                 }
                 Smart::Auto => {
-                    if before.is_some_and(|(_, prev)| prev.fill.is_custom()) {
+                    if had_ancestor_custom_fill {
                         css.push("text-emphasis-color", "currentcolor");
                     }
                 }
             }
-            let pos_changed = before.is_some_and(|(prev_pos, _)| prev_pos != active_pos);
             if position.is_custom()
                 || active_pos == OuterVAlignment::Bottom
-                || pos_changed
+                || had_ancestor_emphasis
             {
                 css.push(
                     "text-emphasis-position",
