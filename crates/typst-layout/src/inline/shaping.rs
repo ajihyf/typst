@@ -486,17 +486,27 @@ impl<'a> ShapedText<'a> {
         };
 
         if self.glyphs.is_fully_empty() {
-            // When there are no glyphs, we just use the vertical metrics of the
-            // first available font.
+            // When there are no glyphs, use the vertical metrics of the first
+            // available unrestricted font (skipping fonts with a restricted
+            // `covers` range such as `latin-in-cjk`), falling back to the first
+            // available font only when every family has `covers`.
             let world = engine.world;
+            let book = world.book();
             let variations = self.styles.get_cloned(TextElem::variations);
-            if let Some(font) = families(self.styles).find_map(|family| {
-                world
-                    .book()
-                    .select(family.as_str(), self.variant)
+            let select = |family: &FontFamily| {
+                book.select(family.as_str(), self.variant)
                     .and_then(|id| world.font(id))
                     .map(|font| font.instantiate(self.variant, size, &variations))
-            }) {
+            };
+            let fams = families(self.styles);
+            if let Some(font) = fams
+                .clone()
+                .filter(|family| family.covers().is_none())
+                .find_map(&select)
+                .or_else(|| {
+                    fams.filter(|family| family.covers().is_some()).find_map(&select)
+                })
+            {
                 expand(&font, TextEdgeBounds::Zero);
             }
         } else {
@@ -1508,4 +1518,265 @@ fn is_justifiable(
         || is_cjk_left_aligned_punctuation(c, x_advance, stretchability, style)
         || is_cjk_right_aligned_punctuation(c, x_advance, stretchability)
         || is_cjk_center_aligned_punctuation(c, style)
+}
+
+#[cfg(test)]
+mod tests {
+    use comemo::Track;
+    use typst_library::diag::{FileError, FileResult};
+    use typst_library::engine::{Route, Sink, Traced};
+    use typst_library::foundations::{
+        Bytes, Datetime, Duration, Module, NativeRuleMap, Regex, Styles,
+    };
+    use typst_library::introspection::EmptyIntrospector;
+    use typst_library::routines::Routines;
+    use typst_library::text::{Covers, Font, FontBook, FontList};
+    use typst_library::{Library, LibraryBuilder};
+    use typst_syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+    use typst_utils::{LazyHash, Protected};
+
+    use super::*;
+
+    static TEST_ROUTINES: Routines = Routines {
+        rules: NativeRuleMap::default,
+        eval_string: |_, _, _, _, _, _, _, _, _| unimplemented!(),
+        eval_closure: |_, _, _, _, _, _, _, _, _, _| unimplemented!(),
+        realize: |_, _, _, _, _, _| unimplemented!(),
+        layout_frame: |_, _, _, _, _| unimplemented!(),
+        html_module: || Module::new("html", Default::default()),
+        html_mathml_body: |_, _| None,
+        html_span_filled: |content, _| content,
+    };
+
+    struct TestWorld {
+        library: LazyHash<Library>,
+        book: LazyHash<FontBook>,
+        fonts: Vec<Font>,
+        main: FileId,
+    }
+
+    impl TestWorld {
+        fn new() -> Self {
+            let fonts: Vec<Font> = typst_assets::fonts()
+                .flat_map(|blob| Font::iter(Bytes::new(blob)))
+                .collect();
+            let book = FontBook::from_fonts(&fonts);
+            let library = LibraryBuilder::from_routines(&TEST_ROUTINES).build();
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(book),
+                fonts,
+                main: FileId::new(RootedPath::new(
+                    VirtualRoot::Project,
+                    VirtualPath::new("main.typ").unwrap(),
+                )),
+            }
+        }
+    }
+
+    impl World for TestWorld {
+        fn library(&self) -> &LazyHash<Library> {
+            &self.library
+        }
+
+        fn book(&self) -> &LazyHash<FontBook> {
+            &self.book
+        }
+
+        fn main(&self) -> FileId {
+            self.main
+        }
+
+        fn source(&self, id: FileId) -> FileResult<Source> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+
+        fn file(&self, id: FileId) -> FileResult<Bytes> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+
+        fn font(&self, index: usize) -> Option<Font> {
+            self.fonts.get(index).cloned()
+        }
+
+        fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
+            None
+        }
+    }
+
+    fn measure_empty(
+        world: &TestWorld,
+        families: Vec<FontFamily>,
+        fallback: bool,
+    ) -> (Abs, Abs) {
+        let mut styles = Styles::new();
+        styles.set(TextElem::font, FontList::new(families).unwrap());
+        styles.set(TextElem::fallback, fallback);
+        styles.set(TextElem::size, typst_library::text::TextSize(Abs::pt(12.0).into()));
+
+        let chain = StyleChain::new(&styles);
+        let shaped = ShapedText {
+            base: 0,
+            text: "",
+            dir: Dir::LTR,
+            lang: Lang::ENGLISH,
+            region: None,
+            styles: chain,
+            variant: FontVariant::default(),
+            glyphs: Glyphs::from_slice(&[]),
+        };
+
+        let introspector = EmptyIntrospector;
+        let traced = Traced::default();
+        let mut sink = Sink::new();
+        let engine = Engine {
+            world: (world as &dyn World).track(),
+            introspector: Protected::new(
+                (&introspector as &dyn typst_library::introspection::Introspector)
+                    .track(),
+            ),
+            traced: traced.track(),
+            sink: sink.track_mut(),
+            route: Route::default(),
+            library: world.library(),
+        };
+
+        shaped.measure(&engine)
+    }
+
+    #[test]
+    fn measure_empty_skips_restricted_covers_fonts() {
+        let world = TestWorld::new();
+        let mono = "DejaVu Sans Mono";
+        let serif = "Libertinus Serif";
+
+        let mono_metrics = measure_empty(&world, vec![FontFamily::new(mono)], false);
+        let serif_metrics = measure_empty(&world, vec![FontFamily::new(serif)], false);
+        assert_ne!(
+            mono_metrics, serif_metrics,
+            "test fonts ({mono}, {serif}) must have distinct vertical metrics"
+        );
+
+        // With `covers: "latin-in-cjk"` on the first font, empty-line height must
+        // use the unrestricted base font rather than the restricted covers font.
+        let latin_in_cjk_mixed = measure_empty(
+            &world,
+            vec![
+                FontFamily::with_coverage(mono, Some(Covers::LatinInCjk)),
+                FontFamily::new(serif),
+            ],
+            false,
+        );
+        assert_eq!(latin_in_cjk_mixed, serif_metrics);
+
+        // Same for regex-restricted `covers`.
+        let regex_mixed = measure_empty(
+            &world,
+            vec![
+                FontFamily::with_coverage(
+                    mono,
+                    Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
+                ),
+                FontFamily::new(serif),
+            ],
+            false,
+        );
+        assert_eq!(regex_mixed, serif_metrics);
+
+        // Missing unrestricted entries between restricted and available base fonts
+        // are skipped cleanly.
+        let with_missing_base = measure_empty(
+            &world,
+            vec![
+                FontFamily::with_coverage(mono, Some(Covers::LatinInCjk)),
+                FontFamily::new("NonExistent Font Family"),
+                FontFamily::new(serif),
+            ],
+            false,
+        );
+        assert_eq!(with_missing_base, serif_metrics);
+
+        // When only a restricted font is configured with `fallback: true`, the
+        // built-in unrestricted fallback (`Libertinus Serif`) is selected.
+        let implicit_fallback = measure_empty(
+            &world,
+            vec![FontFamily::with_coverage(
+                mono,
+                Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
+            )],
+            true,
+        );
+        assert_eq!(implicit_fallback, serif_metrics);
+    }
+
+    #[test]
+    fn measure_empty_falls_back_to_first_covers_font_when_all_restricted() {
+        let world = TestWorld::new();
+        let mono = "DejaVu Sans Mono";
+        let serif = "Libertinus Serif";
+
+        let mono_metrics = measure_empty(&world, vec![FontFamily::new(mono)], false);
+        let serif_metrics = measure_empty(&world, vec![FontFamily::new(serif)], false);
+        assert_ne!(mono_metrics, serif_metrics);
+
+        // When every configured font has `covers` and fallback is disabled,
+        // fall back to the first available font instead of returning zero.
+        let all_restricted = measure_empty(
+            &world,
+            vec![
+                FontFamily::with_coverage(mono, Some(Covers::LatinInCjk)),
+                FontFamily::with_coverage(
+                    serif,
+                    Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
+                ),
+            ],
+            false,
+        );
+        assert_eq!(all_restricted, mono_metrics);
+
+        // Missing first restricted font falls through to the next available restricted font.
+        let first_missing_restricted = measure_empty(
+            &world,
+            vec![
+                FontFamily::with_coverage(
+                    "NonExistent Font Family",
+                    Some(Covers::LatinInCjk),
+                ),
+                FontFamily::with_coverage(
+                    serif,
+                    Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
+                ),
+            ],
+            false,
+        );
+        assert_eq!(first_missing_restricted, serif_metrics);
+    }
+
+    #[test]
+    fn measure_empty_preserves_first_font_when_no_covers() {
+        let world = TestWorld::new();
+        let mono = "DejaVu Sans Mono";
+        let serif = "Libertinus Serif";
+
+        let mono_metrics = measure_empty(&world, vec![FontFamily::new(mono)], false);
+        let serif_metrics = measure_empty(&world, vec![FontFamily::new(serif)], false);
+        assert_ne!(mono_metrics, serif_metrics);
+
+        assert_eq!(
+            measure_empty(
+                &world,
+                vec![FontFamily::new(mono), FontFamily::new(serif)],
+                true,
+            ),
+            mono_metrics,
+        );
+        assert_eq!(
+            measure_empty(
+                &world,
+                vec![FontFamily::new(serif), FontFamily::new(mono)],
+                true,
+            ),
+            serif_metrics,
+        );
+    }
 }

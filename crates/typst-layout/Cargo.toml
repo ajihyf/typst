@@ -42,5 +42,8 @@ unicode-math-class = { workspace = true }
 unicode-script = { workspace = true }
 unicode-segmentation = { workspace = true }
 
+[dev-dependencies]
+typst-assets = { workspace = true, features = ["fonts"] }
+
 [lints]
 workspace = true
