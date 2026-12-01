@@ -854,7 +854,7 @@ pub struct TextElem {
     /// When set to `{none}` (the default), Typst renders only native font faces
     /// and variable font axes without synthetic styling. When set to `{auto}`,
     /// Typst automatically applies a fill-matched stroke (`0.02857em`, unless
-    /// an explicit @text.stroke[`stroke`] is already set) for bold requests and
+    /// a non-`{none}` @text.stroke[`stroke`] is active) for bold requests and
     /// a `-15deg` baseline-anchored slant for italic/oblique requests whenever
     /// the resolved font lacks a native bold or italic/oblique variant.
     ///

@@ -16,10 +16,10 @@ use typst_library::layout::{
 };
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
-    DecoLine, FontAxis, FontFamily, FontInstance, FontStyle, FontVariant, FontVariations,
-    FontWeight, Glyph, Lang, Region, ShiftSettings, StandardAxes, Tag as FontTag,
-    TextEdgeBounds, TextElem, TextItem, families, features, is_default_ignorable,
-    language, variant,
+    AxisValue, DecoLine, FontAxis, FontFamily, FontInstance, FontStyle, FontVariant,
+    FontVariations, FontWeight, Glyph, Lang, Region, ShiftSettings, StandardAxes,
+    Tag as FontTag, TextEdgeBounds, TextElem, TextItem, families, features,
+    is_default_ignorable, language, variant,
 };
 use typst_library::visualize::FixedStroke;
 use typst_utils::SliceExt;
@@ -1454,22 +1454,47 @@ fn custom_variation_value(custom: &FontVariations, tag: FontTag) -> Option<f32> 
     custom.0.iter().rev().find(|(t, _)| *t == tag).map(|(_, v)| v.0)
 }
 
+/// Returns the minimum `wght` axis coordinate considered natively bold.
+///
+/// Standard OpenType `wght` axes use the CSS 1..1000 scale (`axis.max >= 100`),
+/// where SemiBold (`600`) and above are natively bold. Legacy AAT variable
+/// fonts (such as macOS `Skia`, with `wght` in `0.48..3.2` and default `1.0`)
+/// express weight as a multiplier around `default`, so we scale the standard
+/// `600 / 400 = 1.5x` threshold relative to `axis.default` (or the midpoint
+/// above `default` when `default <= 0`).
+fn wght_bold_threshold(axis: &FontAxis) -> Option<f32> {
+    if axis.max.0 >= 100.0 {
+        Some(f32::from(FontWeight::SEMIBOLD.to_number()))
+    } else if axis.max.0 > axis.default.0 {
+        if axis.default.0 > 0.0 {
+            Some(axis.default.0 * 1.5)
+        } else {
+            Some(axis.default.0 + 0.5 * (axis.max.0 - axis.default.0))
+        }
+    } else {
+        None
+    }
+}
+
 /// Whether `axes`/`static_weight`/`instance_variations` natively satisfy a bold
-/// weight request (`>= 600`), clamping `wght` into the font's declared axis
-/// range when supported before falling back to the static face weight.
+/// weight request, clamping `wght` into the font's declared axis range and
+/// comparing against [`wght_bold_threshold`] before falling back to the static
+/// face weight.
 fn font_has_native_bold(
     axes: &[FontAxis],
     static_weight: FontWeight,
     instance_variations: &FontVariations,
 ) -> bool {
     let std_axes = StandardAxes::parse(axes);
-    if let Some(axis) = std_axes.wght {
+    if let Some(axis) = std_axes.wght
+        && let Some(threshold) = wght_bold_threshold(axis)
+    {
         let wght = instance_variations
             .0
             .iter()
             .find(|(tag, _)| *tag == StandardAxes::WGHT)
             .map_or(axis.default, |(_, val)| val.clamp(axis));
-        return wght.0 >= 600.0;
+        return wght.0 >= threshold;
     }
     static_weight >= FontWeight::SEMIBOLD
 }
@@ -1522,11 +1547,13 @@ fn has_native_italic(font: &FontInstance) -> bool {
 }
 
 /// Whether explicit user `text(variations: (wght: ...))` forced a variable font
-/// below bold weight (`< 600`).
+/// below its bold threshold.
 fn axes_explicitly_suppress_bold(axes: &[FontAxis], custom: &FontVariations) -> bool {
     let std_axes = StandardAxes::parse(axes);
-    std_axes.wght.is_some()
-        && custom_variation_value(custom, StandardAxes::WGHT).is_some_and(|w| w < 600.0)
+    let Some(axis) = std_axes.wght else { return false };
+    let Some(threshold) = wght_bold_threshold(axis) else { return false };
+    custom_variation_value(custom, StandardAxes::WGHT)
+        .is_some_and(|w| AxisValue(w).clamp(axis).0 < threshold)
 }
 
 fn explicitly_suppresses_bold(font: &FontInstance, custom: &FontVariations) -> bool {
@@ -1537,12 +1564,14 @@ fn explicitly_suppresses_bold(font: &FontInstance, custom: &FontVariations) -> b
 /// variable font back to upright.
 fn axes_explicitly_suppress_italic(axes: &[FontAxis], custom: &FontVariations) -> bool {
     let std_axes = StandardAxes::parse(axes);
-    let custom_ital = std_axes
-        .ital
-        .and_then(|_| custom_variation_value(custom, StandardAxes::ITAL));
-    let custom_slnt = std_axes
-        .slnt
-        .and_then(|_| custom_variation_value(custom, StandardAxes::SLNT));
+    let custom_ital = std_axes.ital.and_then(|axis| {
+        custom_variation_value(custom, StandardAxes::ITAL)
+            .map(|v| AxisValue(v).clamp(axis).0)
+    });
+    let custom_slnt = std_axes.slnt.and_then(|axis| {
+        custom_variation_value(custom, StandardAxes::SLNT)
+            .map(|v| AxisValue(v).clamp(axis).0)
+    });
     let suppressed_ital = custom_ital.is_some_and(|v| v < 0.5);
     let suppressed_slnt = custom_slnt.is_some_and(|v| v.abs() < 1.0);
     let requested_ital = custom_ital.is_some_and(|v| v >= 0.5);
@@ -2257,6 +2286,63 @@ mod tests {
         assert!(!font_has_native_bold(
             &narrow_wght,
             FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+
+        // Legacy AAT multiplicative `wght` axis (e.g. macOS Skia: 0.48..3.2, def=1.0, Bold=1.95, Black=3.2).
+        let aat_skia = [axis(StandardAxes::WGHT, 0.48, 1.0, 3.2)];
+        // Implicit `#strong` clamps 700.0 -> 3.2 (Black), which is native bold.
+        assert!(font_has_native_bold(
+            &aat_skia,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        // Explicit `variations: (wght: 3.2)` and `(wght: 1.95)` are native bold, not suppressed.
+        assert!(font_has_native_bold(
+            &aat_skia,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 3.2)]),
+        ));
+        assert!(font_has_native_bold(
+            &aat_skia,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 1.95)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &aat_skia,
+            &vars(&[(StandardAxes::WGHT, 3.2)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &aat_skia,
+            &vars(&[(StandardAxes::WGHT, 1.95)]),
+        ));
+        // Regular (`1.0`) is not bold and explicitly suppresses synthesis when passed by the user.
+        assert!(!font_has_native_bold(
+            &aat_skia,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 1.0)]),
+        ));
+        assert!(axes_explicitly_suppress_bold(
+            &aat_skia,
+            &vars(&[(StandardAxes::WGHT, 1.0)]),
+        ));
+        // Light-only AAT axis (0.48..1.2, def=1.0) lacks bold even when clamped to max.
+        let aat_light_only = [axis(StandardAxes::WGHT, 0.48, 1.0, 1.2)];
+        assert!(!font_has_native_bold(
+            &aat_light_only,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        // Degenerate AAT axis (1.0..1.0) falls back to static face weight.
+        let aat_degenerate = [axis(StandardAxes::WGHT, 1.0, 1.0, 1.0)];
+        assert!(!font_has_native_bold(
+            &aat_degenerate,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(font_has_native_bold(
+            &aat_degenerate,
+            FontWeight::BOLD,
             &vars(&[(StandardAxes::WGHT, 700.0)]),
         ));
 
