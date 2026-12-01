@@ -99,6 +99,7 @@ struct UnderlineRunMetric<'a> {
 /// Accumulated members and metrics for one contiguous underline span on a line.
 struct UnderlineSpanAcc<'a> {
     extent: Abs,
+    explicit_offset: Option<Abs>,
     explicit_thickness: Option<Abs>,
     members: Vec<UnderlineEntryKey>,
     runs: Vec<UnderlineRunMetric<'a>>,
@@ -208,10 +209,15 @@ pub fn plan_line_underlines(
                         continue;
                     }
 
-                    let mut group_keys: Vec<(usize, UnderlineSpanKey, Option<Abs>)> =
-                        Vec::new();
+                    let mut group_keys: Vec<(
+                        usize,
+                        UnderlineSpanKey,
+                        Option<Abs>,
+                        Option<Abs>,
+                    )> = Vec::new();
                     for (deco_idx, deco) in decos.iter().enumerate() {
-                        let DecoLine::Underline { stroke, .. } = &deco.line else {
+                        let DecoLine::Underline { stroke, offset, .. } = &deco.line
+                        else {
                             continue;
                         };
                         let occurrence =
@@ -223,16 +229,18 @@ pub fn plan_line_underlines(
                                 occurrence,
                                 script_y_offset,
                             },
+                            offset.custom(),
                             stroke.thickness.custom(),
                         ));
                     }
 
                     active.retain(|(active_key, _)| {
-                        group_keys.iter().any(|(_, k, _)| k == active_key)
+                        group_keys.iter().any(|(_, k, _, _)| k == active_key)
                     });
 
                     let font = &group[0].font;
-                    for (deco_idx, key, explicit_thickness) in group_keys {
+                    for (deco_idx, key, explicit_offset, explicit_thickness) in group_keys
+                    {
                         let span_id = if let Some(&(_, id)) =
                             active.iter().find(|(active_key, _)| *active_key == key)
                         {
@@ -241,6 +249,7 @@ pub fn plan_line_underlines(
                             let id = spans.len();
                             spans.push(UnderlineSpanAcc {
                                 extent: key.deco.extent,
+                                explicit_offset,
                                 explicit_thickness,
                                 members: Vec::new(),
                                 runs: Vec::new(),
@@ -275,36 +284,7 @@ pub fn plan_line_underlines(
         if span.runs.is_empty() {
             continue;
         }
-        let span_has_cjk = span.runs.iter().any(|r| r.has_cjk);
-        if span_has_cjk {
-            emit_resolved_span(
-                &mut entries,
-                span.extent,
-                span.explicit_thickness,
-                &span.members,
-                &span.runs,
-            );
-        } else {
-            // Keep pure-Western mixed-size runs (e.g. 12pt descenders next to
-            // 48pt text) partitioned by font size so upstream descender
-            // evasion is preserved while same-size font/weight runs still unify.
-            let mut start = 0;
-            while start < span.runs.len() {
-                let size = span.runs[start].glyph_size;
-                let mut end = start + 1;
-                while end < span.runs.len() && span.runs[end].glyph_size == size {
-                    end += 1;
-                }
-                emit_resolved_span(
-                    &mut entries,
-                    span.extent,
-                    span.explicit_thickness,
-                    &span.members[start..end],
-                    &span.runs[start..end],
-                );
-                start = end;
-            }
-        }
+        emit_resolved_span(&mut entries, &span);
     }
 
     Some(LineUnderlinePlan { entries })
@@ -312,36 +292,30 @@ pub fn plan_line_underlines(
 
 fn emit_resolved_span(
     entries: &mut FxHashMap<UnderlineEntryKey, ResolvedUnderline>,
-    extent: Abs,
-    explicit_thickness: Option<Abs>,
-    members: &[UnderlineEntryKey],
-    runs: &[UnderlineRunMetric<'_>],
+    span: &UnderlineSpanAcc<'_>,
 ) {
-    let Some((offset, thickness)) =
-        resolve_span_underline_metrics(runs, explicit_thickness)
-    else {
-        return;
-    };
-
-    let n = members.len();
+    let n = span.members.len();
+    // Allocate positive/negative extent once across the full outer span so
+    // pure-Western size partitions never double-trim or overlap at interior
+    // font-size boundaries.
     let mut start_extents = vec![Abs::zero(); n];
     let mut end_extents = vec![Abs::zero(); n];
-    if extent >= Abs::zero() {
-        start_extents[0] = extent;
-        end_extents[n - 1] = extent;
+    if span.extent >= Abs::zero() {
+        start_extents[0] = span.extent;
+        end_extents[n - 1] = span.extent;
     } else {
-        let mut rem_left = -extent;
+        let mut rem_left = -span.extent;
         for k in 0..n {
-            let take = rem_left.min(runs[k].width);
+            let take = rem_left.min(span.runs[k].width);
             start_extents[k] = -take;
             rem_left -= take;
             if rem_left <= Abs::zero() {
                 break;
             }
         }
-        let mut rem_right = -extent;
+        let mut rem_right = -span.extent;
         for k in (0..n).rev() {
-            let take = rem_right.min(runs[k].width);
+            let take = rem_right.min(span.runs[k].width);
             end_extents[k] = -take;
             rem_right -= take;
             if rem_right <= Abs::zero() {
@@ -350,25 +324,93 @@ fn emit_resolved_span(
         }
     }
 
-    let first_visible =
-        (0..n).find(|&k| runs[k].width + start_extents[k] + end_extents[k] > Abs::zero());
-    let last_visible = (0..n)
-        .rev()
-        .find(|&k| runs[k].width + start_extents[k] + end_extents[k] > Abs::zero());
+    let is_visible =
+        |k: usize| span.runs[k].width + start_extents[k] + end_extents[k] > Abs::zero();
+    let global_first_visible = (0..n).find(|&k| is_visible(k));
+    let global_last_visible = (0..n).rev().find(|&k| is_visible(k));
 
-    for (k, &key) in members.iter().enumerate() {
-        entries.insert(
-            key,
-            ResolvedUnderline {
+    let span_has_cjk = span.runs.iter().any(|r| r.has_cjk);
+    let mut partition_ranges: Vec<(usize, usize)> = Vec::new();
+    if span_has_cjk {
+        partition_ranges.push((0, n));
+    } else {
+        // Keep pure-Western mixed-size runs (e.g. 12pt descenders next to
+        // 48pt text) partitioned by font size so upstream descender evasion is
+        // preserved while same-size font/weight runs still unify.
+        let mut start = 0;
+        while start < n {
+            let size = span.runs[start].glyph_size;
+            let mut end = start + 1;
+            while end < n && span.runs[end].glyph_size == size {
+                end += 1;
+            }
+            partition_ranges.push((start, end));
+            start = end;
+        }
+    }
+
+    /// Resolved metrics and visibility bounds for one metric partition of a span.
+    struct ResolvedPartition {
+        start: usize,
+        end: usize,
+        offset: Abs,
+        thickness: Abs,
+        effective_offset: Abs,
+        first_visible: Option<usize>,
+        last_visible: Option<usize>,
+    }
+
+    let resolved_parts: Vec<ResolvedPartition> = partition_ranges
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let (offset, thickness) = resolve_span_underline_metrics(
+                &span.runs[start..end],
+                span.explicit_thickness,
+            )?;
+            let effective_offset = span.explicit_offset.unwrap_or(offset);
+            let first_visible = (start..end).find(|&k| is_visible(k));
+            let last_visible = (start..end).rev().find(|&k| is_visible(k));
+            Some(ResolvedPartition {
+                start,
+                end,
                 offset,
                 thickness,
-                start_extent: start_extents[k],
-                end_extent: end_extents[k],
-                y_compensation: runs[k].y_compensation,
-                is_span_start: first_visible == Some(k),
-                is_span_end: last_visible == Some(k),
-            },
-        );
+                effective_offset,
+                first_visible,
+                last_visible,
+            })
+        })
+        .collect();
+
+    for (p_idx, part) in resolved_parts.iter().enumerate() {
+        let prev_visible_offset = resolved_parts[..p_idx]
+            .iter()
+            .rev()
+            .find(|prev| prev.first_visible.is_some())
+            .map(|prev| prev.effective_offset);
+        let next_visible_offset = resolved_parts[p_idx + 1..]
+            .iter()
+            .find(|next| next.first_visible.is_some())
+            .map(|next| next.effective_offset);
+        let same_prev_plane = prev_visible_offset == Some(part.effective_offset);
+        let same_next_plane = next_visible_offset == Some(part.effective_offset);
+
+        for k in part.start..part.end {
+            entries.insert(
+                span.members[k],
+                ResolvedUnderline {
+                    offset: part.offset,
+                    thickness: part.thickness,
+                    start_extent: start_extents[k],
+                    end_extent: end_extents[k],
+                    y_compensation: span.runs[k].y_compensation,
+                    is_span_start: global_first_visible == Some(k)
+                        || (!same_prev_plane && part.first_visible == Some(k)),
+                    is_span_end: global_last_visible == Some(k)
+                        || (!same_next_plane && part.last_visible == Some(k)),
+                },
+            );
+        }
     }
 }
 
@@ -2066,5 +2108,66 @@ mod tests {
             segs.is_empty(),
             "narrow unobstructed overline below min_width must remain filtered like upstream: {segs:?}"
         );
+    }
+
+    #[test]
+    fn pure_western_mixed_size_applies_positive_and_negative_extent_once_at_outer_edges()
+    {
+        let world = DecoTestWorld::new();
+        for extent_pt in [-4.0, 2.0] {
+            let deco = Decoration {
+                line: DecoLine::Underline {
+                    stroke: Stroke {
+                        thickness: Smart::Custom(Abs::pt(1.0)),
+                        ..Stroke::default()
+                    },
+                    offset: Smart::Custom(Abs::pt(2.0)),
+                    evade: false,
+                    background: false,
+                },
+                extent: Abs::pt(extent_pt),
+            };
+            let s12 = make_styles(
+                vec![FontFamily::new("Libertinus Serif")],
+                12.0,
+                400,
+                None,
+                vec![deco.clone()],
+                false,
+            );
+            let s14 = make_styles(
+                vec![FontFamily::new("Libertinus Serif")],
+                14.0,
+                400,
+                None,
+                vec![deco],
+                false,
+            );
+            let r1 = shape_run(&world, 0, "a", StyleChain::new(&s12), Em::zero());
+            let r2 = shape_run(&world, 1, "b", StyleChain::new(&s14), Em::zero());
+            let total_w = (r1.width() + r2.width()).to_pt();
+            let (_, segs) =
+                commit_items(&world, "ab", vec![Item::Text(r1), Item::Text(r2)]);
+
+            assert_eq!(
+                segs.len(),
+                2,
+                "mixed-size span with extent={extent_pt}pt must emit 2 touching segments: {segs:?}"
+            );
+            assert!(
+                (segs[0].x0 - (-extent_pt)).abs() < 1e-2,
+                "left outer edge must shift by {}pt: {segs:?}",
+                -extent_pt
+            );
+            assert!(
+                (segs[0].x1 - segs[1].x0).abs() < 1e-2,
+                "interior size boundary must touch cleanly without overlap or gap: {segs:?}"
+            );
+            assert!(
+                (segs[1].x1 - (total_w + extent_pt)).abs() < 1e-2,
+                "right outer edge must shift by {extent_pt}pt: {segs:?}"
+            );
+            assert!((segs[0].y - segs[1].y).abs() < 1e-3);
+        }
     }
 }
