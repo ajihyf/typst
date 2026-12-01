@@ -28,8 +28,8 @@ use typst_utils::{LazyHash, Numeric, Protected, SliceExt};
 
 use self::collect::{Item, Segment, SpanMapper, collect};
 use self::deco::{
-    LineUnderlinePlan, UnderlineEntryKey, decorate, decorate_emphasis_marks,
-    plan_line_underlines,
+    DrawnDecoEdge, LineUnderlinePlan, UnderlineEntryKey, decorate,
+    decorate_emphasis_marks, plan_line_underlines,
 };
 use self::finalize::finalize;
 use self::line::{Line, apply_shift, commit, line};

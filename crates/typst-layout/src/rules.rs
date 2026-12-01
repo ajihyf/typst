@@ -25,9 +25,9 @@ use typst_library::model::{
 use typst_library::pdf::{ArtifactElem, ArtifactKind, AttachElem, PdfMarkerTag};
 use typst_library::text::{
     DecoLine, Decoration, EmphasisMarkElem, HighlightElem, ItalicToggle, LinebreakElem,
-    LocalName, OverlineElem, RawElem, RawLine, ScriptKind, ShiftSettings, Smallcaps,
-    SmallcapsElem, SmartQuoteElem, SmartQuotes, SpaceElem, StrikeElem, SubElem,
-    SuperElem, TextElem, TextSize, UnderlineElem, WeightDelta,
+    LocalName, MAX_EMPHASIS_MARK_OFFSET_PT, OverlineElem, RawElem, RawLine, ScriptKind,
+    ShiftSettings, Smallcaps, SmallcapsElem, SmartQuoteElem, SmartQuotes, SpaceElem,
+    StrikeElem, SubElem, SuperElem, TextElem, TextSize, UnderlineElem, WeightDelta,
 };
 use typst_library::visualize::{
     CircleElem, CurveElem, EllipseElem, ImageElem, LineElem, PolygonElem, RectElem,
@@ -654,13 +654,19 @@ const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, _, styles| {
     } else {
         elem.position.get(styles)
     };
+    let offset = elem.offset.resolve(styles);
+    if let Smart::Custom(off) = offset
+        && (!off.is_finite() || off.to_pt().abs() > MAX_EMPHASIS_MARK_OFFSET_PT)
+    {
+        bail!(elem.span(), "emphasis mark offset is too large");
+    }
     Ok(elem.body.clone().set(
         TextElem::deco,
         smallvec![Decoration {
             line: DecoLine::EmphasisMark {
                 style,
                 position,
-                offset: elem.offset.resolve(styles),
+                offset,
                 fill: elem.fill.get_cloned(styles),
             },
             extent: Abs::zero(),

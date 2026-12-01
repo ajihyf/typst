@@ -4,7 +4,7 @@ use std::sync::Arc;
 use az::SaturatingAs;
 use comemo::Track;
 use ecow::{EcoVec, eco_format};
-use typst_library::diag::{At, warning};
+use typst_library::diag::{At, bail, warning};
 use typst_library::foundations::{
     Content, Context, NativeElement, NativeRuleMap, Selector, ShowFn, Smart, StyleChain,
     Target,
@@ -13,7 +13,7 @@ use typst_library::introspection::{
     Counter, DocumentIntrospection, Locator, QueryIntrospection,
 };
 use typst_library::layout::resolve::{Cell, CellGrid, Entry, Header};
-use typst_library::layout::{BlockElem, HElem, OuterVAlignment, Sizing};
+use typst_library::layout::{Abs, BlockElem, HElem, OuterVAlignment, Sizing};
 use typst_library::math::EquationElem;
 use typst_library::math::ir::resolve_equation;
 use typst_library::model::{
@@ -26,12 +26,14 @@ use typst_library::model::{
 };
 use typst_library::routines::Arenas;
 use typst_library::text::{
-    EmphasisMarkElem, EmphasisMarkStyle, HighlightElem, Lang, LinebreakElem,
-    OverlineElem, RawElem, RawLine, SmallcapsElem, SpaceElem, StrikeElem, SubElem,
-    SuperElem, TextElem, UnderlineElem,
+    DecoLine, Decoration, EmphasisMarkElem, HighlightElem, LinebreakElem,
+    MAX_EMPHASIS_MARK_OFFSET_PT, OverlineElem, RawElem, RawLine, SmallcapsElem,
+    SpaceElem, StrikeElem, SubElem, SuperElem, TextElem, UnderlineElem,
+    resolve_active_emphasis_marks,
 };
 use typst_library::visualize::{Color, ImageElem};
 use typst_syntax::Span;
+use typst_utils::Numeric;
 
 use crate::mathml::convert_math_to_nodes;
 use crate::{FrameElem, HtmlAttr, HtmlAttrs, HtmlElem, HtmlTag, attr, css, tag};
@@ -334,10 +336,24 @@ const FOOTNOTE_RULE: ShowFn<FootnoteElem> = |elem, engine, styles| {
 
     // The footnote number that links to the footnote entry.
     let link = elem.realize(engine, styles)?;
-    let sup = SuperElem::new(link)
+    let mut sup = SuperElem::new(link)
         .pack()
         .styled(HtmlElem::role.set(Some("doc-noteref".into())))
         .spanned(span);
+
+    // Isolate footnote callout markers from inherited CSS `text-emphasis`.
+    let lang = styles.get(TextElem::lang);
+    let existing = styles.get_cloned(TextElem::deco);
+    if resolve_active_emphasis_marks(&existing, lang).primary().is_some() {
+        sup = HtmlElem::new(tag::span)
+            .with_css(css::Properties::new().with("text-emphasis-style", "none"))
+            .with_body(Some(sup.set(
+                TextElem::deco,
+                Decoration::suppress_emphasis_mark().into_single_list(),
+            )))
+            .pack()
+            .spanned(span);
+    }
 
     // Indicates the presence of a default footnote rule to emit an error when
     // no footnote container is available.
@@ -717,34 +733,87 @@ const STRIKE_RULE: ShowFn<StrikeElem> =
 const HIGHLIGHT_RULE: ShowFn<HighlightElem> =
     |elem, _, _| Ok(HtmlElem::new(tag::mark).with_body(Some(elem.body.clone())).pack());
 
-const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, _, styles| {
+const EMPHASIS_MARK_RULE: ShowFn<EmphasisMarkElem> = |elem, engine, styles| {
     let lang = styles.get(TextElem::lang);
     let style = elem.style.get(styles);
-    let mut props = css::Properties::new();
-    let style_css = match style {
-        Smart::Custom(None) => "none",
-        Smart::Custom(Some(style)) => style.to_css(),
-        Smart::Auto => EmphasisMarkStyle::default_for(lang).to_css(),
+    let position = if matches!(style, Smart::Custom(None)) && !elem.position.is_set() {
+        Smart::Auto
+    } else {
+        elem.position.get(styles)
     };
-    props.push("text-emphasis-style", style_css);
-    if !matches!(style, Smart::Custom(None)) {
-        let raw_pos = elem.position.get(styles);
-        let pos =
-            raw_pos.unwrap_or_else(|| EmphasisMarkStyle::default_position_for(lang));
-        if raw_pos.is_custom() || lang == Lang::CHINESE {
-            props.push(
-                "text-emphasis-position",
-                match pos {
-                    OuterVAlignment::Top => "over right",
-                    OuterVAlignment::Bottom => "under right",
-                },
-            );
+    let offset = elem.offset.resolve(styles);
+    if let Smart::Custom(off) = offset
+        && (!off.is_finite() || off.to_pt().abs() > MAX_EMPHASIS_MARK_OFFSET_PT)
+    {
+        bail!(elem.span(), "emphasis mark offset is too large");
+    }
+    if elem.offset.get(styles).is_custom() {
+        // CSS Text Decoration has no `text-emphasis-offset` property.
+        engine.sink.warn(warning!(
+            elem.span(),
+            "emphasis mark offset is ignored during HTML export"
+        ));
+    }
+
+    let fill = elem.fill.get_cloned(styles);
+    let new_deco = Decoration {
+        line: DecoLine::EmphasisMark { style, position, offset, fill },
+        extent: Abs::zero(),
+    };
+
+    let existing = styles.get_cloned(TextElem::deco);
+    let before = resolve_active_emphasis_marks(&existing, lang).primary();
+    let mut combined = existing.clone();
+    combined.push(new_deco.clone());
+    let after = resolve_active_emphasis_marks(&combined, lang).primary();
+
+    let styled_body = elem.body.clone().set(TextElem::deco, new_deco.into_single_list());
+
+    // When per-side `style: none` clears only an inactive side (e.g.
+    // `style: none, position: top` inside an active bottom mark), keep the
+    // inherited mark intact instead of emitting `text-emphasis-style: none`.
+    if matches!(style, Smart::Custom(None)) && before == after && after.is_some() {
+        return Ok(styled_body);
+    }
+
+    let mut css = css::Properties::build((engine, elem.span()));
+    match after {
+        None => {
+            css.push("text-emphasis-style", "none");
+        }
+        Some((active_pos, mark)) => {
+            css.push("text-emphasis-style", mark.style.to_css());
+            match mark.fill {
+                Smart::Custom(paint) => {
+                    css.push("text-emphasis-color", paint);
+                }
+                Smart::Auto => {
+                    if before.is_some_and(|(_, prev)| prev.fill.is_custom()) {
+                        css.push("text-emphasis-color", "currentcolor");
+                    }
+                }
+            }
+            let pos_changed = before.is_some_and(|(prev_pos, _)| prev_pos != active_pos);
+            if position.is_custom()
+                || active_pos == OuterVAlignment::Bottom
+                || pos_changed
+            {
+                css.push(
+                    "text-emphasis-position",
+                    match active_pos {
+                        OuterVAlignment::Top => "over right",
+                        OuterVAlignment::Bottom => "under right",
+                    },
+                );
+            }
         }
     }
+
     Ok(HtmlElem::new(tag::span)
-        .with_css(props)
-        .with_body(Some(elem.body.clone()))
-        .pack())
+        .with_css(css.finish())
+        .with_body(Some(styled_body))
+        .pack()
+        .spanned(elem.span()))
 };
 
 const SMALLCAPS_RULE: ShowFn<SmallcapsElem> = |elem, _, styles| {
@@ -863,11 +932,18 @@ const EQUATION_RULE: ShowFn<EquationElem> = |elem, engine, styles| {
 
     let block = elem.block.get(styles);
     let body = convert_math_to_nodes(item, engine, styles, block)?;
-    let math = HtmlElem::new(tag::mathml::math)
+    let mut math_elem = HtmlElem::new(tag::mathml::math)
         .with_body(Some(Content::sequence(body)))
-        .with_optional_attr(attr::mathml::display, block.then_some("block"))
-        .pack()
-        .spanned(elem.span());
+        .with_optional_attr(attr::mathml::display, block.then_some("block"));
+    if styles
+        .get_cloned(TextElem::deco)
+        .iter()
+        .any(Decoration::is_emphasis_suppression)
+    {
+        math_elem = math_elem
+            .with_css(css::Properties::new().with("text-emphasis-style", "none"));
+    }
+    let math = math_elem.pack().spanned(elem.span());
 
     Ok(if block { BlockElem::packed(math) } else { math })
 };

@@ -2,12 +2,10 @@ use kurbo::{BezPath, Line, ParamCurve};
 use rustc_hash::FxHashMap;
 use ttf_parser::{GlyphId, OutlineBuilder};
 use typst_library::foundations::Smart;
-use typst_library::layout::{
-    Abs, Em, Frame, FrameItem, HideElem, OuterVAlignment, Point, Size,
-};
+use typst_library::layout::{Abs, Em, Frame, FrameItem, HideElem, Point, Size};
 use typst_library::text::{
     BottomEdge, DecoLine, Decoration, EmphasisMarkStyle, FontInstance, Glyph,
-    TextEdgeBounds, TextElem, TextItem, TopEdge,
+    TextEdgeBounds, TextElem, TextItem, TopEdge, resolve_active_emphasis_marks,
 };
 use typst_library::visualize::{
     Curve, FillRule, FixedStroke, Geometry, LineJoin, Paint, Shape,
@@ -41,8 +39,9 @@ const CJK_UNDERLINE_THICKNESS_MIN: Em = Em::new(0.05);
 const EMPHASIS_MARK_BOTTOM_TOP_OFFSET: Em = Em::new(0.34);
 
 /// Default upward distance from the glyph baseline to the bottom edge of a top
-/// emphasis mark (clearing both CJK top bounds and Latin ascenders).
-const EMPHASIS_MARK_TOP_BOTTOM_OFFSET: Em = Em::new(1.02);
+/// emphasis mark (clearing both CJK top bounds and Latin ascenders while
+/// staying below previous-line descenders at default paragraph leading).
+const EMPHASIS_MARK_TOP_BOTTOM_OFFSET: Em = Em::new(0.86);
 
 /// Minimum clearance between an active underline's bottom edge and a bottom
 /// emphasis mark's top edge (W3C CLREQ line-first, dot-below stacking), or
@@ -552,7 +551,21 @@ fn glyph_skips_underline_evade(text: &TextItem, glyph: &Glyph) -> bool {
         .is_some_and(|slice| slice.chars().any(is_cjk_underline_char))
 }
 
+/// The vertical outer edge of an underline or overline that was actually drawn
+/// onto a line frame (used to coordinate emphasis-mark placement with the exact
+/// rendered geometry).
+#[derive(Debug, Copy, Clone)]
+pub enum DrawnDecoEdge {
+    /// Bottom edge (`y + thickness / 2`) of a drawn underline segment.
+    UnderlineBottom(Abs),
+    /// Top edge (`y - thickness / 2`) of a drawn overline segment.
+    OverlineTop(Abs),
+}
+
 /// Add line decorations to a single run of shaped text.
+///
+/// Returns the outer vertical edge of a drawn underline or overline when at
+/// least one segment is actually emitted to `frame`.
 pub fn decorate(
     frame: &mut Frame,
     deco: &Decoration,
@@ -561,7 +574,7 @@ pub fn decorate(
     shift: Abs,
     pos: Point,
     resolved_underline: Option<ResolvedUnderline>,
-) {
+) -> Option<DrawnDecoEdge> {
     let font_metrics = text.font.metrics();
 
     if let DecoLine::Highlight { fill, stroke, top_edge, bottom_edge, radius } =
@@ -576,7 +589,7 @@ pub fn decorate(
                 .into_iter()
                 .map(|shape| (origin, FrameItem::Shape(shape, Span::detached()))),
         );
-        return;
+        return None;
     }
 
     let (
@@ -587,6 +600,7 @@ pub fn decorate(
         evade,
         background,
         is_underline,
+        is_overline,
         start_extent,
         end_extent,
         y_compensation,
@@ -600,6 +614,7 @@ pub fn decorate(
             offset,
             false,
             *background,
+            false,
             false,
             deco.extent,
             deco.extent,
@@ -615,6 +630,7 @@ pub fn decorate(
             *evade,
             *background,
             false,
+            true,
             deco.extent,
             deco.extent,
             Abs::zero(),
@@ -658,6 +674,7 @@ pub fn decorate(
                 *evade,
                 *background,
                 true,
+                false,
                 start_ext,
                 end_ext,
                 y_comp,
@@ -665,7 +682,7 @@ pub fn decorate(
                 span_end,
             )
         }
-        _ => return,
+        _ => return None,
     };
 
     let offset = offset.unwrap_or(default_offset) - shift + y_compensation;
@@ -680,9 +697,10 @@ pub fn decorate(
     let end = pos.x + width + end_extent;
 
     if end <= start {
-        return;
+        return None;
     }
 
+    let mut drew_any = false;
     let mut push_segment = |from: Abs, to: Abs, prepend: bool, allow_short: bool| {
         let target_x = to - from;
         if target_x <= Abs::zero() {
@@ -698,12 +716,26 @@ pub fn decorate(
             } else {
                 frame.push(origin, FrameItem::Shape(shape, Span::detached()));
             }
+            drew_any = true;
+        }
+    };
+
+    let drawn_edge = |emitted: bool| -> Option<DrawnDecoEdge> {
+        if !emitted {
+            return None;
+        }
+        if is_underline {
+            Some(DrawnDecoEdge::UnderlineBottom(pos.y + offset + stroke.thickness / 2.0))
+        } else if is_overline {
+            Some(DrawnDecoEdge::OverlineTop(pos.y + offset - stroke.thickness / 2.0))
+        } else {
+            None
         }
     };
 
     if !evade {
         push_segment(start, end, background, true);
-        return;
+        return drawn_edge(drew_any);
     }
 
     let line = Line::new(
@@ -751,7 +783,7 @@ pub fn decorate(
     if intersections.is_empty() {
         let allow_short = is_underline && (!is_span_start || !is_span_end);
         push_segment(start, end, background, allow_short);
-        return;
+        return drawn_edge(drew_any);
     }
 
     // Add start and end points, taking padding into account.
@@ -776,6 +808,8 @@ pub fn decorate(
             && ((!is_span_start && from == start) || (!is_span_end && to == end));
         push_segment(from, to, background, allow_short);
     }
+
+    drawn_edge(drew_any)
 }
 
 // Return the top/bottom edge of the text given the metric of the font.
@@ -799,13 +833,6 @@ fn determine_edges(
     }
 
     (top, bottom)
-}
-
-#[derive(Debug, Copy, Clone)]
-struct ResolvedEmphasisMark<'a> {
-    style: EmphasisMarkStyle,
-    offset: Smart<Abs>,
-    fill: &'a Smart<Paint>,
 }
 
 struct EmphasisMarkShapeSpec {
@@ -932,125 +959,6 @@ fn build_emphasis_mark_shape(
     }
 }
 
-fn resolve_active_emphasis_marks<'a>(
-    decos: &'a [Decoration],
-    text: &TextItem,
-) -> (Option<ResolvedEmphasisMark<'a>>, Option<ResolvedEmphasisMark<'a>>) {
-    let mut top: Option<ResolvedEmphasisMark<'a>> = None;
-    let mut bottom: Option<ResolvedEmphasisMark<'a>> = None;
-    for deco in decos {
-        let DecoLine::EmphasisMark { style, position, offset, fill } = &deco.line else {
-            continue;
-        };
-        match style {
-            Smart::Custom(None) => match position {
-                Smart::Auto => {
-                    top = None;
-                    bottom = None;
-                }
-                Smart::Custom(OuterVAlignment::Top) => top = None,
-                Smart::Custom(OuterVAlignment::Bottom) => bottom = None,
-            },
-            Smart::Auto | Smart::Custom(Some(_)) => {
-                let resolved_style = match style {
-                    Smart::Custom(Some(s)) => *s,
-                    Smart::Auto => EmphasisMarkStyle::default_for(text.lang),
-                    Smart::Custom(None) => unreachable!(),
-                };
-                let resolved_pos = position.unwrap_or_else(|| {
-                    EmphasisMarkStyle::default_position_for(text.lang)
-                });
-                let mark =
-                    ResolvedEmphasisMark { style: resolved_style, offset: *offset, fill };
-                match resolved_pos {
-                    OuterVAlignment::Top => top = Some(mark),
-                    OuterVAlignment::Bottom => bottom = Some(mark),
-                }
-            }
-        }
-    }
-    (top, bottom)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn max_drawn_underline_bottom(
-    decos: &[Decoration],
-    text: &TextItem,
-    width: Abs,
-    shift: Abs,
-    pos: Point,
-    underline_plan: Option<&LineUnderlinePlan>,
-    item_idx: usize,
-    group_idx: usize,
-) -> Option<Abs> {
-    let font_metrics = text.font.metrics();
-    let mut deepest: Option<Abs> = None;
-
-    for (deco_idx, deco) in decos.iter().enumerate() {
-        let DecoLine::Underline { stroke, offset, .. } = &deco.line else {
-            continue;
-        };
-        let resolved = underline_plan.and_then(|plan| {
-            plan.get(UnderlineEntryKey { item_idx, group_idx, deco_idx })
-        });
-        if underline_plan.is_some() && resolved.is_none() {
-            continue;
-        }
-
-        let (def_offset, def_thickness, start_ext, end_ext, y_comp) = match resolved {
-            Some(r) => {
-                (r.offset, r.thickness, r.start_extent, r.end_extent, r.y_compensation)
-            }
-            None => (
-                -font_metrics.underline.position.at(text.size),
-                font_metrics.underline.thickness.at(text.size),
-                deco.extent,
-                deco.extent,
-                Abs::zero(),
-            ),
-        };
-        if width + start_ext + end_ext <= Abs::zero() {
-            continue;
-        }
-
-        let ul_y = pos.y + offset.unwrap_or(def_offset) - shift + y_comp;
-        let ul_thickness = stroke.thickness.unwrap_or(def_thickness);
-        let ul_bottom = ul_y + ul_thickness / 2.0;
-        deepest = Some(deepest.map_or(ul_bottom, |prev| prev.max(ul_bottom)));
-    }
-
-    deepest
-}
-
-fn min_drawn_overline_top(
-    decos: &[Decoration],
-    text: &TextItem,
-    width: Abs,
-    shift: Abs,
-    pos: Point,
-) -> Option<Abs> {
-    let font_metrics = text.font.metrics();
-    let mut highest: Option<Abs> = None;
-
-    for deco in decos {
-        let DecoLine::Overline { stroke, offset, .. } = &deco.line else {
-            continue;
-        };
-        if width + 2.0 * deco.extent <= Abs::zero() {
-            continue;
-        }
-
-        let def_offset = -font_metrics.overline.position.at(text.size);
-        let def_thickness = font_metrics.overline.thickness.at(text.size);
-        let ov_y = pos.y + offset.unwrap_or(def_offset) - shift;
-        let ov_thickness = stroke.thickness.unwrap_or(def_thickness);
-        let ov_top = ov_y - ov_thickness / 2.0;
-        highest = Some(highest.map_or(ov_top, |prev| prev.min(ov_top)));
-    }
-
-    highest
-}
-
 fn emit_emphasis_mark_run(
     frame: &mut Frame,
     text: &TextItem,
@@ -1060,6 +968,13 @@ fn emit_emphasis_mark_run(
 ) {
     let origin_y = mark_center_y - spec.size.y / 2.0;
     let half_w = spec.size.x / 2.0;
+    if !(origin_y.to_pt() as f32).is_finite()
+        || !(spec.size.x.to_pt() as f32).is_finite()
+        || !(spec.size.y.to_pt() as f32).is_finite()
+        || origin_y.to_pt().abs() > 1e12
+    {
+        return;
+    }
 
     let glyphs = &text.glyphs;
     let mut i = 0;
@@ -1106,52 +1021,53 @@ fn emit_emphasis_mark_run(
         };
 
         if mark_count == 1 {
-            let center_x = pos.x + cluster_start_x + x_off + visual_w / 2.0;
-            frame.push(
-                Point::new(center_x - half_w, origin_y),
-                FrameItem::Shape(spec.shape.clone(), Span::detached()),
-            );
+            let origin_x = pos.x + cluster_start_x + x_off + visual_w / 2.0 - half_w;
+            if (origin_x.to_pt() as f32).is_finite() && origin_x.to_pt().abs() <= 1e12 {
+                frame.push(
+                    Point::new(origin_x, origin_y),
+                    FrameItem::Shape(spec.shape.clone(), Span::detached()),
+                );
+            }
         } else {
             let count_f = mark_count as f64;
             for k in 0..mark_count {
                 let frac = (k as f64 + 0.5) / count_f;
-                let center_x = pos.x + cluster_start_x + x_off + visual_w * frac;
-                frame.push(
-                    Point::new(center_x - half_w, origin_y),
-                    FrameItem::Shape(spec.shape.clone(), Span::detached()),
-                );
+                let origin_x = pos.x + cluster_start_x + x_off + visual_w * frac - half_w;
+                if (origin_x.to_pt() as f32).is_finite() && origin_x.to_pt().abs() <= 1e12
+                {
+                    frame.push(
+                        Point::new(origin_x, origin_y),
+                        FrameItem::Shape(spec.shape.clone(), Span::detached()),
+                    );
+                }
             }
         }
     }
 }
 
 /// Add per-cluster emphasis marks to a single run of shaped text, coordinating
-/// bottom marks below any active underline (W3C CLREQ line-first, dot-below)
-/// and top marks above any active overline.
-#[allow(clippy::too_many_arguments)]
+/// bottom marks below any actually drawn underline (W3C CLREQ line-first,
+/// dot-below) and top marks above any actually drawn overline.
 pub fn decorate_emphasis_marks(
     frame: &mut Frame,
     decos: &[Decoration],
     text: &TextItem,
-    width: Abs,
-    shift: Abs,
     y_compensation: Abs,
     pos: Point,
-    underline_plan: Option<&LineUnderlinePlan>,
-    item_idx: usize,
-    group_idx: usize,
+    drawn_underline_bottom: Option<Abs>,
+    drawn_overline_top: Option<Abs>,
 ) {
     if text.glyphs.is_empty() {
         return;
     }
-    let (top_mark, bottom_mark) = resolve_active_emphasis_marks(decos, text);
-    if top_mark.is_none() && bottom_mark.is_none() {
+    let resolved = resolve_active_emphasis_marks(decos, text.lang);
+    if resolved.top.is_none() && resolved.bottom.is_none() {
         return;
     }
 
     let glyph_baseline_y = pos.y + y_compensation;
 
-    if let Some(mark) = bottom_mark {
+    if let Some(mark) = resolved.bottom {
         let paint = mark.fill.clone().unwrap_or_else(|| text.fill.as_decoration());
         let spec = build_emphasis_mark_shape(mark.style, text.size, paint);
         let center_y = match mark.offset {
@@ -1159,16 +1075,7 @@ pub fn decorate_emphasis_marks(
             Smart::Auto => {
                 let base_top =
                     glyph_baseline_y + EMPHASIS_MARK_BOTTOM_TOP_OFFSET.at(text.size);
-                let mark_top = match max_drawn_underline_bottom(
-                    decos,
-                    text,
-                    width,
-                    shift,
-                    pos,
-                    underline_plan,
-                    item_idx,
-                    group_idx,
-                ) {
+                let mark_top = match drawn_underline_bottom {
                     Some(ul_bottom) => base_top
                         .max(ul_bottom + EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
                     None => base_top,
@@ -1179,7 +1086,7 @@ pub fn decorate_emphasis_marks(
         emit_emphasis_mark_run(frame, text, pos, center_y, &spec);
     }
 
-    if let Some(mark) = top_mark {
+    if let Some(mark) = resolved.top {
         let paint = mark.fill.clone().unwrap_or_else(|| text.fill.as_decoration());
         let spec = build_emphasis_mark_shape(mark.style, text.size, paint);
         let center_y = match mark.offset {
@@ -1187,12 +1094,11 @@ pub fn decorate_emphasis_marks(
             Smart::Auto => {
                 let base_bottom =
                     glyph_baseline_y - EMPHASIS_MARK_TOP_BOTTOM_OFFSET.at(text.size);
-                let mark_bottom =
-                    match min_drawn_overline_top(decos, text, width, shift, pos) {
-                        Some(ov_top) => base_bottom
-                            .min(ov_top - EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
-                        None => base_bottom,
-                    };
+                let mark_bottom = match drawn_overline_top {
+                    Some(ov_top) => base_bottom
+                        .min(ov_top - EMPHASIS_MARK_LINE_CLEARANCE.at(text.size)),
+                    None => base_bottom,
+                };
                 mark_bottom - spec.outer_half_h
             }
         };
@@ -1262,7 +1168,9 @@ mod tests {
         Bytes, Datetime, Duration, Module, NativeRuleMap, Smart, StyleChain, Styles,
     };
     use typst_library::introspection::{EmptyIntrospector, Locator, Tag, TagFlags};
-    use typst_library::layout::{Abs, Dir, Em, Frame, FrameItem, HideElem, Point};
+    use typst_library::layout::{
+        Abs, Dir, Em, Frame, FrameItem, HideElem, OuterVAlignment, Point,
+    };
     use typst_library::routines::Routines;
     use typst_library::text::{
         Covers, DecoLine, Decoration, Font, FontBook, FontFamily, FontList, FontWeight,
@@ -2717,8 +2625,8 @@ mod tests {
             assert_eq!(marks.len(), 2);
             for m in &marks {
                 assert!(
-                    (m.bottom_y - (baseline - 1.02 * 12.0)).abs() < 0.12,
-                    "top mark bottom expected near baseline - 1.02em: {m:?} (baseline={baseline})"
+                    (m.bottom_y - (baseline - 0.86 * 12.0)).abs() < 0.12,
+                    "top mark bottom expected near baseline - 0.86em: {m:?} (baseline={baseline})"
                 );
                 if expect_sesame {
                     assert!(
@@ -3124,6 +3032,119 @@ mod tests {
             comb_marks.len(),
             1,
             "zero-advance GPOS combining glyph group must not emit duplicate dot: {comb_marks:?}"
+        );
+    }
+
+    #[test]
+    fn emphasis_mark_ignores_omitted_evade_underline_and_overline_segments() {
+        let world = DecoTestWorld::new();
+        let dot_deco = default_emphasis_deco();
+        let top_dot_deco = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::Dot)),
+                position: Smart::Custom(OuterVAlignment::Top),
+                offset: Smart::Auto,
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+
+        // Narrow "I" with large negative extent leaves a segment shorter than
+        // `min_width = 0.162em` under `evade: true`, so `decorate` omits the
+        // line completely; emphasis marks must stay at their baseline default
+        // instead of being displaced by the undrawn `offset: 24pt` / `-24pt`.
+        let omitted_ul = Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke::default(),
+                offset: Smart::Custom(Abs::pt(24.0)),
+                evade: true,
+                background: false,
+            },
+            extent: Abs::pt(-1.5),
+        };
+        let omitted_ov = Decoration {
+            line: DecoLine::Overline {
+                stroke: Stroke::default(),
+                offset: Smart::Custom(Abs::pt(-24.0)),
+                evade: true,
+                background: false,
+            },
+            extent: Abs::pt(-1.5),
+        };
+
+        let plain_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![dot_deco.clone(), top_dot_deco.clone()],
+            false,
+        );
+        let omitted_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![omitted_ul, omitted_ov, dot_deco, top_dot_deco],
+            false,
+        );
+
+        let r_plain =
+            shape_run(&world, 0, "I", StyleChain::new(&plain_styles), Em::zero());
+        let (f_plain, _) = commit_items(&world, "I", vec![Item::Text(r_plain)]);
+        let r_omitted =
+            shape_run(&world, 0, "I", StyleChain::new(&omitted_styles), Em::zero());
+        let (f_omitted, _) = commit_items(&world, "I", vec![Item::Text(r_omitted)]);
+
+        let mut omitted_lines = Vec::new();
+        collect_line_segments(&f_omitted, Point::zero(), &mut omitted_lines);
+        assert!(
+            omitted_lines.is_empty(),
+            "expected evade min-width filter to omit both lines, got {omitted_lines:?}"
+        );
+
+        let mut plain_marks = Vec::new();
+        let mut omitted_marks = Vec::new();
+        collect_curve_marks(&f_plain, Point::zero(), false, &mut plain_marks);
+        collect_curve_marks(&f_omitted, Point::zero(), false, &mut omitted_marks);
+        assert_eq!(plain_marks.len(), 2);
+        assert_eq!(omitted_marks.len(), 2);
+        for (p, o) in plain_marks.iter().zip(omitted_marks.iter()) {
+            assert!(
+                (p.top_y - o.top_y).abs() < 0.01
+                    && (p.bottom_y - o.bottom_y).abs() < 0.01,
+                "omitted underline/overline must not displace emphasis marks: plain={p:?}, omitted={o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn emphasis_mark_skips_non_finite_or_out_of_range_coordinates() {
+        let world = DecoTestWorld::new();
+        let huge_deco = Decoration {
+            line: DecoLine::EmphasisMark {
+                style: Smart::Custom(Some(EmphasisMarkStyle::Dot)),
+                position: Smart::Custom(OuterVAlignment::Bottom),
+                offset: Smart::Custom(Abs::pt(1e40)),
+                fill: Smart::Auto,
+            },
+            extent: Abs::zero(),
+        };
+        let styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![huge_deco],
+            false,
+        );
+        let run = shape_run(&world, 0, "A", StyleChain::new(&styles), Em::zero());
+        let (frame, _) = commit_items(&world, "A", vec![Item::Text(run)]);
+        let mut marks = Vec::new();
+        collect_curve_marks(&frame, Point::zero(), false, &mut marks);
+        assert!(
+            marks.is_empty(),
+            "out-of-range emphasis mark coordinate must be skipped safely, got {marks:?}"
         );
     }
 }

@@ -323,3 +323,165 @@ static ROUTINES: LazyLock<Routines> = LazyLock::new(|| Routines {
     html_mathml_body: typst_html::html_mathml_body,
     html_span_filled: typst_html::html_span_filled,
 });
+
+#[cfg(test)]
+mod emphasis_mark_tests {
+    use super::*;
+    use typst_html::{HtmlDocument, HtmlOptions, html};
+    use typst_library::diag::FileResult;
+    use typst_library::foundations::{Bytes, Datetime, Duration};
+    use typst_library::text::{Font, FontBook};
+    use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
+    use typst_utils::LazyHash;
+
+    struct MinimalWorld {
+        library: LazyHash<Library>,
+        book: LazyHash<FontBook>,
+        source: Source,
+    }
+
+    impl MinimalWorld {
+        fn new(text: &str) -> Self {
+            let features = [Feature::Html].into_iter().collect();
+            let library = Library::builder().with_features(features).build();
+            let id = FileId::new(RootedPath::new(
+                VirtualRoot::Project,
+                VirtualPath::new("main.typ").unwrap(),
+            ));
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(FontBook::new()),
+                source: Source::new(id, text.into()),
+            }
+        }
+    }
+
+    impl World for MinimalWorld {
+        fn library(&self) -> &LazyHash<Library> {
+            &self.library
+        }
+        fn book(&self) -> &LazyHash<FontBook> {
+            &self.book
+        }
+        fn main(&self) -> FileId {
+            self.source.id()
+        }
+        fn source(&self, id: FileId) -> FileResult<Source> {
+            if id == self.source.id() {
+                Ok(self.source.clone())
+            } else {
+                Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+            }
+        }
+        fn file(&self, id: FileId) -> FileResult<Bytes> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn font(&self, _: usize) -> Option<Font> {
+            None
+        }
+        fn today(&self, _: Option<Duration>) -> Option<Datetime> {
+            None
+        }
+    }
+
+    fn compile_html(src: &str) -> (String, Vec<String>) {
+        let world = MinimalWorld::new(src);
+        let warned = compile::<HtmlDocument>(&world);
+        let doc = warned.output.expect("HTML compile succeeds");
+        let rendered =
+            html(&doc, &HtmlOptions::default()).expect("HTML serialize succeeds");
+        let warnings =
+            warned.warnings.into_iter().map(|w| w.message.to_string()).collect();
+        (rendered, warnings)
+    }
+
+    #[test]
+    fn html_emphasis_mark_emits_fill_warns_on_offset_and_isolates_footnotes_and_math() {
+        let (out, warnings) = compile_html(
+            r#"#set text(lang: "zh")
+#emphasis-mark(fill: red, offset: 8pt)[甲#footnote[注]$x^2$]"#,
+        );
+        assert!(
+            out.contains("text-emphasis-style: filled dot"),
+            "missing style in HTML: {out}"
+        );
+        assert!(
+            out.contains("text-emphasis-color: #ff4136"),
+            "missing color in HTML: {out}"
+        );
+        assert!(
+            out.contains("text-emphasis-position: under right"),
+            "missing position in HTML: {out}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("emphasis mark offset is ignored")),
+            "expected offset warning, got: {warnings:?}"
+        );
+        assert!(
+            out.contains(r#"style="text-emphasis-style: none"><sup role="doc-noteref""#),
+            "footnote callout must reset text-emphasis-style: none in HTML: {out}"
+        );
+        assert!(
+            out.contains(r#"<math style="text-emphasis-style: none">"#),
+            "inline math must reset text-emphasis-style: none in HTML: {out}"
+        );
+    }
+
+    #[test]
+    fn html_emphasis_mark_preserves_inherited_bottom_on_top_only_clear_and_restores_surviving_side()
+     {
+        // Clearing top inside bottom must NOT emit `text-emphasis-style: none`.
+        let (preserved, _) = compile_html(
+            r#"#emphasis-mark(position: bottom)[#emphasis-mark(style: none, position: top)[A]]"#,
+        );
+        assert!(
+            !preserved.contains("text-emphasis-style: none"),
+            "top-only clear must not wipe inherited bottom mark in HTML: {preserved}"
+        );
+        assert!(
+            preserved.contains("text-emphasis-position: under right"),
+            "expected inherited bottom mark in HTML: {preserved}"
+        );
+
+        // Clearing dominant top while bottom is still active restores bottom mark + color.
+        let (restored, _) = compile_html(
+            r#"#emphasis-mark(position: bottom, fill: blue)[#emphasis-mark(position: top, style: "circle", fill: red)[#emphasis-mark(style: none, position: top)[A]]]"#,
+        );
+        assert!(
+            !restored.contains("text-emphasis-style: none"),
+            "restoring surviving bottom side must not emit none: {restored}"
+        );
+        assert!(
+            restored.contains("text-emphasis-style: filled circle"),
+            "middle top circle expected: {restored}"
+        );
+        assert!(
+            restored.contains("text-emphasis-color: #0074d9"),
+            "surviving bottom blue color must be restored: {restored}"
+        );
+
+        // Full `style: none` clears inherited bottom mark.
+        let (cleared, _) = compile_html(
+            r#"#emphasis-mark(position: bottom)[#emphasis-mark(style: none)[A]]"#,
+        );
+        assert!(
+            cleared.contains("text-emphasis-style: none"),
+            "unqualified style: none must clear inherited mark in HTML: {cleared}"
+        );
+    }
+
+    #[test]
+    fn emphasis_mark_rejects_out_of_range_offset_cleanly() {
+        let world = MinimalWorld::new(r#"#emphasis-mark(offset: 1e40pt)[A]"#);
+        let warned_html = compile::<HtmlDocument>(&world);
+        assert!(
+            warned_html.output.is_err(),
+            "out-of-range offset must fail cleanly in HTML target"
+        );
+        let warned_paged = compile::<typst_layout::PagedDocument>(&world);
+        assert!(
+            warned_paged.output.is_err(),
+            "out-of-range offset must fail cleanly in paged target"
+        );
+    }
+}

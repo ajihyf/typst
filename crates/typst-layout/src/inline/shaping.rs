@@ -27,8 +27,8 @@ use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
 
 use super::{
-    Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey, decorate,
-    decorate_emphasis_marks,
+    DrawnDecoEdge, Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey,
+    decorate, decorate_emphasis_marks,
 };
 use crate::modifiers::FrameModifyText;
 
@@ -539,6 +539,8 @@ impl<'a> ShapedText<'a> {
                 // strikethroughs, highlights, and emphasis marks remain
                 // unskewed.
                 frame.push(pos, wrap_text(item.clone()));
+                let mut drawn_underline_bottom: Option<Abs> = None;
+                let mut drawn_overline_top: Option<Abs> = None;
                 for (deco_idx, deco) in decos.iter().enumerate() {
                     if matches!(deco.line, DecoLine::EmphasisMark { .. }) {
                         continue;
@@ -552,7 +554,7 @@ impl<'a> ShapedText<'a> {
                     {
                         continue;
                     }
-                    decorate(
+                    match decorate(
                         &mut frame,
                         deco,
                         &item,
@@ -560,19 +562,29 @@ impl<'a> ShapedText<'a> {
                         shift,
                         pos,
                         resolved_underline,
-                    );
+                    ) {
+                        Some(DrawnDecoEdge::UnderlineBottom(bottom)) => {
+                            drawn_underline_bottom = Some(
+                                drawn_underline_bottom
+                                    .map_or(bottom, |prev| prev.max(bottom)),
+                            );
+                        }
+                        Some(DrawnDecoEdge::OverlineTop(top)) => {
+                            drawn_overline_top = Some(
+                                drawn_overline_top.map_or(top, |prev| prev.min(top)),
+                            );
+                        }
+                        None => {}
+                    }
                 }
                 decorate_emphasis_marks(
                     &mut frame,
                     &decos,
                     &item,
-                    width,
-                    shift,
                     y_compensation,
                     pos,
-                    underline_plan,
-                    item_idx,
-                    group_idx,
+                    drawn_underline_bottom,
+                    drawn_overline_top,
                 );
             }
 

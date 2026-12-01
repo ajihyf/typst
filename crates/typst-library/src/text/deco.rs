@@ -1,8 +1,14 @@
+use smallvec::{SmallVec, smallvec};
+
 use crate::foundations::{Cast, Content, Smart, elem};
 use crate::introspection::{Locatable, Tagged};
 use crate::layout::{Abs, Corners, Length, OuterVAlignment, Rel, Sides};
 use crate::text::{BottomEdge, BottomEdgeMetric, Lang, TopEdge, TopEdgeMetric};
 use crate::visualize::{Color, FixedStroke, Paint, Stroke};
+
+/// Maximum allowed magnitude (in points) for an explicit emphasis mark offset.
+/// Keeps mark coordinates safely within finite 32-bit PDF coordinate bounds.
+pub const MAX_EMPHASIS_MARK_OFFSET_PT: f64 = 1e6;
 
 /// Underlines text.
 ///
@@ -401,6 +407,108 @@ impl Decoration {
     pub const fn is_emphasis_suppression(&self) -> bool {
         matches!(self.line, DecoLine::EmphasisMark { style: Smart::Custom(None), .. })
     }
+
+    /// Wraps this decoration in a single-element list for `TextElem::deco`.
+    pub fn into_single_list(self) -> SmallVec<[Self; 1]> {
+        smallvec![self]
+    }
+}
+
+/// A resolved active emphasis mark on one vertical side (`top` or `bottom`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ResolvedEmphasisMark<'a> {
+    pub style: EmphasisMarkStyle,
+    pub offset: Smart<Abs>,
+    pub fill: &'a Smart<Paint>,
+}
+
+/// Active emphasis marks resolved across a `TextElem::deco` chain.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ResolvedEmphasisMarks<'a> {
+    pub top: Option<ResolvedEmphasisMark<'a>>,
+    pub bottom: Option<ResolvedEmphasisMark<'a>>,
+    /// The side most recently set (used by single-slot targets such as HTML/CSS).
+    pub latest_side: Option<OuterVAlignment>,
+}
+
+impl<'a> ResolvedEmphasisMarks<'a> {
+    /// Returns the primary active mark for single-slot targets (such as CSS
+    /// `text-emphasis`), preferring the most recently configured active side.
+    pub fn primary(self) -> Option<(OuterVAlignment, ResolvedEmphasisMark<'a>)> {
+        match (self.latest_side, self.top, self.bottom) {
+            (Some(OuterVAlignment::Top), Some(mark), _) => {
+                Some((OuterVAlignment::Top, mark))
+            }
+            (Some(OuterVAlignment::Bottom), _, Some(mark)) => {
+                Some((OuterVAlignment::Bottom, mark))
+            }
+            (_, _, Some(mark)) => Some((OuterVAlignment::Bottom, mark)),
+            (_, Some(mark), _) => Some((OuterVAlignment::Top, mark)),
+            (_, None, None) => None,
+        }
+    }
+}
+
+/// Resolves active top and bottom emphasis marks from `decos` for `lang`,
+/// applying innermost-wins overrides and per-side or full `style: none`
+/// suppression.
+pub fn resolve_active_emphasis_marks<'a>(
+    decos: &'a [Decoration],
+    lang: Lang,
+) -> ResolvedEmphasisMarks<'a> {
+    let mut top: Option<ResolvedEmphasisMark<'a>> = None;
+    let mut bottom: Option<ResolvedEmphasisMark<'a>> = None;
+    let mut latest_side: Option<OuterVAlignment> = None;
+
+    for deco in decos {
+        let DecoLine::EmphasisMark { style, position, offset, fill } = &deco.line else {
+            continue;
+        };
+        match style {
+            Smart::Custom(None) => match position {
+                Smart::Auto => {
+                    top = None;
+                    bottom = None;
+                    latest_side = None;
+                }
+                Smart::Custom(OuterVAlignment::Top) => {
+                    top = None;
+                    if latest_side == Some(OuterVAlignment::Top) {
+                        latest_side = bottom.map(|_| OuterVAlignment::Bottom);
+                    }
+                }
+                Smart::Custom(OuterVAlignment::Bottom) => {
+                    bottom = None;
+                    if latest_side == Some(OuterVAlignment::Bottom) {
+                        latest_side = top.map(|_| OuterVAlignment::Top);
+                    }
+                }
+            },
+            Smart::Auto | Smart::Custom(Some(_)) => {
+                let resolved_style = match style {
+                    Smart::Custom(Some(s)) => *s,
+                    Smart::Auto => EmphasisMarkStyle::default_for(lang),
+                    Smart::Custom(None) => unreachable!(),
+                };
+                let resolved_pos = position
+                    .unwrap_or_else(|| EmphasisMarkStyle::default_position_for(lang));
+                let mark =
+                    ResolvedEmphasisMark { style: resolved_style, offset: *offset, fill };
+                match resolved_pos {
+                    OuterVAlignment::Top => {
+                        top = Some(mark);
+                        latest_side = Some(OuterVAlignment::Top);
+                    }
+                    OuterVAlignment::Bottom => {
+                        bottom = Some(mark);
+                        latest_side = Some(OuterVAlignment::Bottom);
+                    }
+                }
+            }
+        }
+    }
+
+    ResolvedEmphasisMarks { top, bottom, latest_side }
 }
 
 /// A kind of decorative line or text emphasis mark.
