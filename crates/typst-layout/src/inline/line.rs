@@ -564,7 +564,8 @@ pub fn commit(
 
     // Plan unified cross-run underline metrics across the visual line before
     // building individual text frames.
-    let underline_plan = plan_line_underlines(line);
+    let underline_plan =
+        plan_line_underlines(line, justification_ratio, extra_justification);
 
     // Build the frames and determine the height and baseline.
     let mut frames = vec![];

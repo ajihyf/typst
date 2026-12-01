@@ -22,7 +22,7 @@ use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
 
-use super::{Item, LineUnderlinePlan, Range, SpanMapper, decorate};
+use super::{Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey, decorate};
 use crate::modifiers::FrameModifyText;
 
 const SHY: char = '\u{ad}';
@@ -320,6 +320,33 @@ impl ShapedGlyph {
         self.x_advance -= amount;
         self.adjustability.shrinkability.1 -= amount;
     }
+
+    /// Compute left and right justification adjustments for a kept glyph.
+    pub(super) fn justified_adjustments(
+        &self,
+        justification_ratio: f64,
+        extra_justification: Abs,
+        glyph_size: Abs,
+    ) -> (Em, Em) {
+        let adjustability_left = if justification_ratio < 0.0 {
+            self.shrinkability().0
+        } else {
+            self.stretchability().0
+        };
+        let adjustability_right = if justification_ratio < 0.0 {
+            self.shrinkability().1
+        } else {
+            self.stretchability().1
+        };
+
+        let justification_left = adjustability_left * justification_ratio;
+        let mut justification_right = adjustability_right * justification_ratio;
+        if self.is_justifiable() {
+            justification_right += Em::from_abs(extra_justification, glyph_size);
+        }
+
+        (justification_left, justification_right)
+    }
 }
 
 impl<'a> ShapedText<'a> {
@@ -374,24 +401,12 @@ impl<'a> ShapedText<'a> {
                     let kept = self.glyphs.kept.contains(&i);
 
                     let (x_advance, x_offset) = if kept {
-                        let adjustability_left = if justification_ratio < 0.0 {
-                            shaped.shrinkability().0
-                        } else {
-                            shaped.stretchability().0
-                        };
-                        let adjustability_right = if justification_ratio < 0.0 {
-                            shaped.shrinkability().1
-                        } else {
-                            shaped.stretchability().1
-                        };
-
-                        let justification_left = adjustability_left * justification_ratio;
-                        let mut justification_right =
-                            adjustability_right * justification_ratio;
-                        if shaped.is_justifiable() {
-                            justification_right +=
-                                Em::from_abs(extra_justification, glyph_size)
-                        }
+                        let (justification_left, justification_right) = shaped
+                            .justified_adjustments(
+                                justification_ratio,
+                                extra_justification,
+                                glyph_size,
+                            );
 
                         frame.size_mut().x += justification_left.at(glyph_size)
                             + justification_right.at(glyph_size);
@@ -460,8 +475,9 @@ impl<'a> ShapedText<'a> {
                 // Apply line decorations.
                 frame.push(pos, FrameItem::Text(item.clone()));
                 for (deco_idx, deco) in decos.iter().enumerate() {
-                    let resolved_underline = underline_plan
-                        .and_then(|plan| plan.get(item_idx, group_idx, deco_idx));
+                    let resolved_underline = underline_plan.and_then(|plan| {
+                        plan.get(UnderlineEntryKey { item_idx, group_idx, deco_idx })
+                    });
                     if underline_plan.is_some()
                         && matches!(deco.line, DecoLine::Underline { .. })
                         && resolved_underline.is_none()
