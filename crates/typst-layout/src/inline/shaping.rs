@@ -14,7 +14,7 @@ use typst_library::foundations::{Regex, Smart, StyleChain};
 use typst_library::layout::{Abs, Dir, Em, Frame, FrameItem, Point, Rel, Size};
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
-    FontFamily, FontInstance, FontVariant, FontVariations, Glyph, Lang, Region,
+    DecoLine, FontFamily, FontInstance, FontVariant, FontVariations, Glyph, Lang, Region,
     ShiftSettings, TextEdgeBounds, TextElem, TextItem, families, features,
     is_default_ignorable, language, variant,
 };
@@ -22,7 +22,7 @@ use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
 
-use super::{Item, Range, SpanMapper, decorate};
+use super::{Item, LineUnderlinePlan, Range, SpanMapper, decorate};
 use crate::modifiers::FrameModifyText;
 
 const SHY: char = '\u{ad}';
@@ -111,6 +111,11 @@ impl<'a> Glyphs<'a> {
     /// Accesses all glyphs, not just the untrimmed ones.
     pub fn all(&self) -> &[ShapedGlyph] {
         self.inner.as_ref()
+    }
+
+    /// Returns the index range of kept (untrimmed) glyphs within [`all`](Self::all).
+    pub fn kept_range(&self) -> Range {
+        self.kept.clone()
     }
 
     /// Whether this contains neither kept nor trimmed glyphs.
@@ -328,6 +333,8 @@ impl<'a> ShapedText<'a> {
         spans: &SpanMapper,
         justification_ratio: f64,
         extra_justification: Abs,
+        underline_plan: Option<&LineUnderlinePlan>,
+        item_idx: usize,
     ) -> Frame {
         let (top, bottom) = self.measure(engine);
         let size = Size::new(self.width(), top + bottom);
@@ -344,10 +351,11 @@ impl<'a> ShapedText<'a> {
         let span_offset = self.styles.get(TextElem::span_offset);
 
         let mut i = 0;
-        for ((font, y_offset, glyph_size), group) in self
+        for (group_idx, ((font, y_offset, glyph_size), group)) in self
             .glyphs
             .all()
             .group_by_key(|g| (g.font.clone(), g.y_offset, g.size))
+            .enumerate()
         {
             let mut range = group[0].range.clone();
             for glyph in group {
@@ -451,8 +459,24 @@ impl<'a> ShapedText<'a> {
             } else {
                 // Apply line decorations.
                 frame.push(pos, FrameItem::Text(item.clone()));
-                for deco in &decos {
-                    decorate(&mut frame, deco, &item, width, shift, pos);
+                for (deco_idx, deco) in decos.iter().enumerate() {
+                    let resolved_underline = underline_plan
+                        .and_then(|plan| plan.get(item_idx, group_idx, deco_idx));
+                    if underline_plan.is_some()
+                        && matches!(deco.line, DecoLine::Underline { .. })
+                        && resolved_underline.is_none()
+                    {
+                        continue;
+                    }
+                    decorate(
+                        &mut frame,
+                        deco,
+                        &item,
+                        width,
+                        shift,
+                        pos,
+                        resolved_underline,
+                    );
                 }
             }
 

@@ -1,13 +1,369 @@
 use kurbo::{BezPath, Line, ParamCurve};
+use rustc_hash::FxHashMap;
 use ttf_parser::{GlyphId, OutlineBuilder};
-use typst_library::layout::{Abs, Em, Frame, FrameItem, Point, Size};
+use typst_library::layout::{Abs, Em, Frame, FrameItem, HideElem, Point, Size};
 use typst_library::text::{
-    BottomEdge, DecoLine, Decoration, TextEdgeBounds, TextItem, TopEdge,
+    BottomEdge, DecoLine, Decoration, FontInstance, Glyph, TextEdgeBounds, TextElem,
+    TextItem, TopEdge,
 };
 use typst_library::visualize::{FixedStroke, Geometry};
 use typst_syntax::Span;
+use typst_utils::{Numeric, SliceExt};
+use unicode_script::{Script, UnicodeScript};
 
+use super::Line as InlineLine;
+use super::collect::Item;
 use crate::shapes::styled_rect;
+
+/// Minimum downward underline offset (relative to the baseline) when an
+/// auto-positioned underline span contains CJK glyphs, providing consistent
+/// clearance below Han/Kana/Hangul bottom strokes across fonts whose
+/// `post.underlinePosition` is too shallow.
+const CJK_UNDERLINE_OFFSET_MIN: Em = Em::new(0.25);
+
+/// Minimum clearance between the deepest CJK glyph bottom bound in a span and
+/// the underline centerline when `offset` is `auto`.
+const CJK_UNDERLINE_CLEARANCE_GAP: Em = Em::new(0.05);
+
+/// Minimum auto underline thickness when a span contains CJK glyphs, guarding
+/// against pathologically thin `post.underlineThickness` metrics (such as
+/// `0.02em` in macOS Songti/STSong/Kaiti/STHeiti).
+const CJK_UNDERLINE_THICKNESS_MIN: Em = Em::new(0.05);
+
+/// Unified cross-run underline parameters resolved for a single glyph group
+/// inside a [`ShapedText`](super::ShapedText) run.
+#[derive(Debug, Copy, Clone)]
+pub struct ResolvedUnderline {
+    /// Unified downward distance from the unshifted baseline (positive downwards).
+    pub offset: Abs,
+    /// Unified stroke thickness used when `stroke.thickness` is `auto`.
+    pub thickness: Abs,
+    /// Whether this glyph group starts its contiguous underline span.
+    pub is_span_start: bool,
+    /// Whether this glyph group ends its contiguous underline span.
+    pub is_span_end: bool,
+}
+
+/// Precomputed cross-run underline layout for a single visual line.
+#[derive(Debug, Default)]
+pub struct LineUnderlinePlan {
+    entries: FxHashMap<(usize, usize, usize), ResolvedUnderline>,
+}
+
+impl LineUnderlinePlan {
+    /// Look up the resolved underline parameters for `(item_idx, group_idx, deco_idx)`.
+    pub fn get(
+        &self,
+        item_idx: usize,
+        group_idx: usize,
+        deco_idx: usize,
+    ) -> Option<ResolvedUnderline> {
+        self.entries.get(&(item_idx, group_idx, deco_idx)).copied()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct UnderlineSpanKey {
+    deco: Decoration,
+    occurrence: usize,
+    y_offset_abs: Abs,
+}
+
+struct UnderlineRunMetric<'a> {
+    font: &'a FontInstance,
+    glyph_size: Abs,
+    weight: u16,
+    has_cjk: bool,
+    max_cjk_bottom: Abs,
+}
+
+struct UnderlineSpanAcc<'a> {
+    members: Vec<(usize, usize, usize)>,
+    runs: Vec<UnderlineRunMetric<'a>>,
+}
+
+/// Plan unified underline metrics across contiguous runs on a visual line.
+///
+/// Returns `None` when the line contains no underline decorations so normal
+/// lines incur zero allocations.
+pub fn plan_line_underlines(line: &InlineLine<'_>) -> Option<LineUnderlinePlan> {
+    let has_underline = line.items.iter().any(|item| {
+        item.text().is_some_and(|shaped| {
+            shaped
+                .styles
+                .get_cloned(TextElem::deco)
+                .iter()
+                .any(|deco| matches!(deco.line, DecoLine::Underline { .. }))
+        })
+    });
+    if !has_underline {
+        return None;
+    }
+
+    let mut spans: Vec<UnderlineSpanAcc<'_>> = Vec::new();
+    let mut active: Vec<(UnderlineSpanKey, usize)> = Vec::new();
+
+    for (item_idx, (_, item)) in line.items.indexed_iter().enumerate() {
+        match &**item {
+            Item::Tag(_) | Item::Skip(_) => {}
+            Item::Absolute(v, _) if v.is_zero() => {}
+            Item::Absolute(..) | Item::Fractional(..) | Item::Frame(..) => {
+                active.clear();
+            }
+            Item::Text(shaped) => {
+                if shaped.glyphs.is_empty() {
+                    continue;
+                }
+                if shaped.styles.get(HideElem::hidden) {
+                    active.clear();
+                    continue;
+                }
+
+                let text_size = shaped.styles.resolve(TextElem::size);
+                let decos = shaped.styles.get_cloned(TextElem::deco);
+                let weight = shaped.variant.weight.to_number();
+                let kept_range = shaped.glyphs.kept_range();
+
+                let mut glyph_idx = 0usize;
+                for (group_idx, ((_, y_offset, glyph_size), group)) in shaped
+                    .glyphs
+                    .all()
+                    .group_by_key(|g| (g.font.clone(), g.y_offset, g.size))
+                    .enumerate()
+                {
+                    let group_start = glyph_idx;
+                    glyph_idx += group.len();
+
+                    let mut has_kept = false;
+                    let mut group_has_cjk = false;
+                    let mut group_max_cjk_bottom = Abs::zero();
+
+                    for (offset_in_group, g) in group.iter().enumerate() {
+                        if !kept_range.contains(&(group_start + offset_in_group)) {
+                            continue;
+                        }
+                        has_kept = true;
+                        let is_cjk = shaped_glyph_is_cjk(shaped.text, shaped.base, g);
+                        if is_cjk {
+                            group_has_cjk = true;
+                            if let Some(bbox) =
+                                g.font.ttf().glyph_bounding_box(GlyphId(g.glyph_id))
+                            {
+                                let bottom = -g.font.to_em(bbox.y_min).at(g.size);
+                                group_max_cjk_bottom.set_max(bottom);
+                            }
+                        }
+                    }
+
+                    if !has_kept {
+                        continue;
+                    }
+
+                    let y_offset_abs = y_offset.at(text_size);
+                    let mut group_keys: Vec<(usize, UnderlineSpanKey)> = Vec::new();
+                    for (deco_idx, deco) in decos.iter().enumerate() {
+                        if !matches!(deco.line, DecoLine::Underline { .. }) {
+                            continue;
+                        }
+                        let occurrence =
+                            decos[..deco_idx].iter().filter(|prev| *prev == deco).count();
+                        group_keys.push((
+                            deco_idx,
+                            UnderlineSpanKey {
+                                deco: deco.clone(),
+                                occurrence,
+                                y_offset_abs,
+                            },
+                        ));
+                    }
+
+                    active.retain(|(active_key, _)| {
+                        group_keys.iter().any(|(_, k)| k == active_key)
+                    });
+
+                    let font = &group[0].font;
+                    for (deco_idx, key) in group_keys {
+                        let span_id = if let Some(&(_, id)) =
+                            active.iter().find(|(active_key, _)| *active_key == key)
+                        {
+                            id
+                        } else {
+                            let id = spans.len();
+                            spans.push(UnderlineSpanAcc {
+                                members: Vec::new(),
+                                runs: Vec::new(),
+                            });
+                            active.push((key, id));
+                            id
+                        };
+
+                        let acc = &mut spans[span_id];
+                        acc.members.push((item_idx, group_idx, deco_idx));
+                        acc.runs.push(UnderlineRunMetric {
+                            font,
+                            glyph_size,
+                            weight,
+                            has_cjk: group_has_cjk,
+                            max_cjk_bottom: group_max_cjk_bottom,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries = FxHashMap::default();
+    for span in spans {
+        let Some((offset, thickness)) = resolve_span_underline_metrics(&span.runs) else {
+            continue;
+        };
+        let last_idx = span.members.len().saturating_sub(1);
+        for (member_idx, key) in span.members.into_iter().enumerate() {
+            entries.insert(
+                key,
+                ResolvedUnderline {
+                    offset,
+                    thickness,
+                    is_span_start: member_idx == 0,
+                    is_span_end: member_idx == last_idx,
+                },
+            );
+        }
+    }
+
+    Some(LineUnderlinePlan { entries })
+}
+
+fn resolve_span_underline_metrics(runs: &[UnderlineRunMetric<'_>]) -> Option<(Abs, Abs)> {
+    let first = runs.first()?;
+    let span_size = runs.iter().map(|r| r.glyph_size).fold(Abs::zero(), Abs::max);
+    let span_has_cjk = runs.iter().any(|r| r.has_cjk);
+
+    let max_size_runs: Vec<&UnderlineRunMetric<'_>> =
+        runs.iter().filter(|r| r.glyph_size == span_size).collect();
+    let candidates: Vec<&UnderlineRunMetric<'_>> = if span_has_cjk {
+        max_size_runs
+    } else {
+        let positive_runs: Vec<&UnderlineRunMetric<'_>> = max_size_runs
+            .iter()
+            .copied()
+            .filter(|r| r.font.metrics().underline.thickness > Em::zero())
+            .collect();
+        if positive_runs.is_empty() { max_size_runs } else { positive_runs }
+    };
+
+    let min_weight = candidates.iter().map(|r| r.weight).min().unwrap_or(first.weight);
+    let base_runs: Vec<&UnderlineRunMetric<'_>> =
+        candidates.into_iter().filter(|r| r.weight == min_weight).collect();
+
+    let thickness = if span_has_cjk {
+        let cjk_base: Vec<&UnderlineRunMetric<'_>> =
+            base_runs.iter().copied().filter(|r| r.has_cjk).collect();
+        let chosen = if cjk_base.is_empty() { &base_runs } else { &cjk_base };
+        chosen
+            .iter()
+            .map(|r| {
+                r.font
+                    .metrics()
+                    .underline
+                    .thickness
+                    .max(CJK_UNDERLINE_THICKNESS_MIN)
+                    .at(r.glyph_size)
+            })
+            .fold(Abs::zero(), Abs::max)
+    } else {
+        base_runs
+            .iter()
+            .map(|r| r.font.metrics().underline.thickness.at(r.glyph_size))
+            .fold(Abs::zero(), Abs::max)
+    };
+
+    let mut offset = -first.font.metrics().underline.position.at(first.glyph_size);
+    for r in &runs[1..] {
+        offset.set_max(-r.font.metrics().underline.position.at(r.glyph_size));
+    }
+
+    if span_has_cjk {
+        let max_cjk_bottom =
+            runs.iter().map(|r| r.max_cjk_bottom).fold(Abs::zero(), Abs::max);
+        offset.set_max(CJK_UNDERLINE_OFFSET_MIN.at(span_size));
+        offset.set_max(max_cjk_bottom + CJK_UNDERLINE_CLEARANCE_GAP.at(span_size));
+    }
+
+    Some((offset, thickness))
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c.script(),
+        Script::Han
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Hangul
+            | Script::Bopomofo
+    ) || matches!(c, '\u{3005}' | '\u{30FC}')
+}
+
+fn is_cjk_punctuation_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF65}'
+            | '\u{FFE0}'..='\u{FFE6}'
+    )
+}
+
+fn is_cjk_underline_char(c: char) -> bool {
+    is_cjk_char(c) || is_cjk_punctuation_char(c)
+}
+
+fn shaped_glyph_is_cjk(full_text: &str, base: usize, glyph: &super::ShapedGlyph) -> bool {
+    if let (Some(start), Some(end)) =
+        (glyph.range.start.checked_sub(base), glyph.range.end.checked_sub(base))
+        && let Some(slice) = full_text.get(start..end)
+    {
+        return slice.chars().any(is_cjk_underline_char);
+    }
+    is_cjk_underline_char(glyph.c)
+}
+
+fn glyph_skips_underline_evade(text: &TextItem, glyph: &Glyph) -> bool {
+    text.text
+        .get(glyph.range())
+        .is_some_and(|slice| slice.chars().any(is_cjk_underline_char))
+}
+
+fn single_run_underline_metrics(text: &TextItem) -> (Abs, Abs) {
+    let font_metrics = text.font.metrics();
+    let mut has_cjk = false;
+    let mut max_cjk_bottom = Abs::zero();
+
+    for glyph in &text.glyphs {
+        if glyph_skips_underline_evade(text, glyph) {
+            has_cjk = true;
+            if let Some(bbox) = text.font.ttf().glyph_bounding_box(GlyphId(glyph.id)) {
+                let bottom = -text.font.to_em(bbox.y_min).at(text.size);
+                max_cjk_bottom.set_max(bottom);
+            }
+        }
+    }
+
+    let mut offset = -font_metrics.underline.position.at(text.size);
+    let thickness = if has_cjk {
+        offset.set_max(CJK_UNDERLINE_OFFSET_MIN.at(text.size));
+        offset.set_max(max_cjk_bottom + CJK_UNDERLINE_CLEARANCE_GAP.at(text.size));
+        font_metrics
+            .underline
+            .thickness
+            .max(CJK_UNDERLINE_THICKNESS_MIN)
+            .at(text.size)
+    } else {
+        font_metrics.underline.thickness.at(text.size)
+    };
+
+    (offset, thickness)
+}
 
 /// Add line decorations to a single run of shaped text.
 pub fn decorate(
@@ -17,6 +373,7 @@ pub fn decorate(
     width: Abs,
     shift: Abs,
     pos: Point,
+    resolved_underline: Option<ResolvedUnderline>,
 ) {
     let font_metrics = text.font.metrics();
 
@@ -35,36 +392,91 @@ pub fn decorate(
         return;
     }
 
-    let (stroke, metrics, offset, evade, background) = match &deco.line {
-        DecoLine::Strikethrough { stroke, offset, background } => {
-            (stroke, font_metrics.strikethrough, offset, false, *background)
-        }
-        DecoLine::Overline { stroke, offset, evade, background } => {
-            (stroke, font_metrics.overline, offset, *evade, *background)
-        }
+    let (
+        stroke,
+        default_offset,
+        default_thickness,
+        offset,
+        evade,
+        background,
+        is_underline,
+        is_span_start,
+        is_span_end,
+    ) = match &deco.line {
+        DecoLine::Strikethrough { stroke, offset, background } => (
+            stroke,
+            -font_metrics.strikethrough.position.at(text.size),
+            font_metrics.strikethrough.thickness.at(text.size),
+            offset,
+            false,
+            *background,
+            false,
+            true,
+            true,
+        ),
+        DecoLine::Overline { stroke, offset, evade, background } => (
+            stroke,
+            -font_metrics.overline.position.at(text.size),
+            font_metrics.overline.thickness.at(text.size),
+            offset,
+            *evade,
+            *background,
+            false,
+            true,
+            true,
+        ),
         DecoLine::Underline { stroke, offset, evade, background } => {
-            (stroke, font_metrics.underline, offset, *evade, *background)
+            let (def_offset, def_thickness, span_start, span_end) =
+                match resolved_underline {
+                    Some(resolved) => (
+                        resolved.offset,
+                        resolved.thickness,
+                        resolved.is_span_start,
+                        resolved.is_span_end,
+                    ),
+                    None => {
+                        let (o, t) = single_run_underline_metrics(text);
+                        (o, t, true, true)
+                    }
+                };
+            (
+                stroke,
+                def_offset,
+                def_thickness,
+                offset,
+                *evade,
+                *background,
+                true,
+                span_start,
+                span_end,
+            )
         }
         _ => return,
     };
 
-    let offset = offset.unwrap_or(-metrics.position.at(text.size)) - shift;
-    let stroke = stroke.clone().unwrap_or(FixedStroke::from_pair(
-        text.fill.as_decoration(),
-        metrics.thickness.at(text.size),
-    ));
+    let offset = offset.unwrap_or(default_offset) - shift;
+    let stroke = stroke
+        .clone()
+        .unwrap_or(FixedStroke::from_pair(text.fill.as_decoration(), default_thickness));
 
     let gap_padding = 0.08 * text.size;
     let min_width = 0.162 * text.size;
 
-    let start = pos.x - deco.extent;
-    let end = pos.x + width + deco.extent;
+    let start = if is_span_start { pos.x - deco.extent } else { pos.x };
+    let end = if is_span_end { pos.x + width + deco.extent } else { pos.x + width };
 
-    let mut push_segment = |from: Abs, to: Abs, prepend: bool| {
-        let origin = Point::new(from, pos.y + offset);
-        let target = Point::new(to - from, Abs::zero());
+    if end <= start {
+        return;
+    }
 
-        if target.x >= min_width || !evade {
+    let mut push_segment = |from: Abs, to: Abs, prepend: bool, allow_short: bool| {
+        let target_x = to - from;
+        if target_x <= Abs::zero() {
+            return;
+        }
+        if target_x >= min_width || !evade || allow_short {
+            let origin = Point::new(from, pos.y + offset);
+            let target = Point::new(target_x, Abs::zero());
             let shape = Geometry::Line(target).stroked(stroke.clone());
 
             if prepend {
@@ -76,7 +488,7 @@ pub fn decorate(
     };
 
     if !evade {
-        push_segment(start, end, background);
+        push_segment(start, end, background, true);
         return;
     }
 
@@ -89,6 +501,12 @@ pub fn decorate(
     let mut intersections = vec![];
 
     for glyph in text.glyphs.iter() {
+        let advance = glyph.x_advance.at(text.size);
+        if is_underline && glyph_skips_underline_evade(text, glyph) {
+            x += advance;
+            continue;
+        }
+
         let dx = glyph.x_offset.at(text.size) + x;
         let mut builder =
             BezPathBuilder::new(font_metrics.units_per_em, text.size, dx.to_raw());
@@ -96,7 +514,7 @@ pub fn decorate(
         let bbox = text.font.ttf().outline_glyph(GlyphId(glyph.id), &mut builder);
         let path = builder.finish();
 
-        x += glyph.x_advance.at(text.size);
+        x += advance;
 
         // Only do the costly segments intersection test if the line
         // intersects the bounding box.
@@ -116,6 +534,11 @@ pub fn decorate(
         }
     }
 
+    if intersections.is_empty() {
+        push_segment(start, end, background, true);
+        return;
+    }
+
     // Add start and end points, taking padding into account.
     intersections.push(start - gap_padding);
     intersections.push(end + gap_padding);
@@ -127,12 +550,16 @@ pub fn decorate(
         let l = edge[0];
         let r = edge[1];
 
-        // If we are too close, don't draw the segment
+        // If we are too close, don't draw the segment.
         if r - l < gap_padding {
             continue;
-        } else {
-            push_segment(l + gap_padding, r - gap_padding, background);
         }
+
+        let from = (l + gap_padding).max(start);
+        let to = (r - gap_padding).min(end);
+        let allow_short =
+            (!is_span_start && from == start) || (!is_span_end && to == end);
+        push_segment(from, to, background, allow_short);
     }
 }
 
@@ -209,5 +636,993 @@ impl OutlineBuilder for BezPathBuilder {
 
     fn close(&mut self) {
         self.path.close_path();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use comemo::Track;
+    use typst_library::diag::{FileError, FileResult};
+    use typst_library::engine::{Engine, Route, Sink, Traced};
+    use typst_library::foundations::{
+        Bytes, Datetime, Duration, Module, NativeRuleMap, Smart, StyleChain, Styles,
+    };
+    use typst_library::introspection::{EmptyIntrospector, Locator, Tag, TagFlags};
+    use typst_library::layout::{Abs, Dir, Em, Frame, FrameItem, HideElem, Point};
+    use typst_library::routines::Routines;
+    use typst_library::text::{
+        Covers, DecoLine, Decoration, Font, FontBook, FontFamily, FontList, FontWeight,
+        Lang, TextElem, TextSize,
+    };
+    use typst_library::visualize::{Color, Geometry, Paint, Stroke};
+    use typst_library::{Library, LibraryBuilder, World};
+    use typst_syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+    use typst_utils::{LazyHash, Protected};
+
+    use super::*;
+    use crate::inline::collect::{Item, SpanMapper};
+    use crate::inline::line::{Line as InlineLine, LogicalIndex, commit};
+    use crate::inline::prepare::Preparation;
+    use crate::inline::shaping::{Adjustability, Glyphs, ShapedGlyph, ShapedText};
+    use crate::inline::{Config, Linebreaks};
+
+    static TEST_ROUTINES: Routines = Routines {
+        rules: NativeRuleMap::default,
+        eval_string: |_, _, _, _, _, _, _, _, _| unimplemented!(),
+        eval_closure: |_, _, _, _, _, _, _, _, _, _| unimplemented!(),
+        realize: |_, _, _, _, _, _| unimplemented!(),
+        layout_frame: |_, _, _, _, _| unimplemented!(),
+        html_module: || Module::new("html", Default::default()),
+        html_mathml_body: |_, _| None,
+        html_span_filled: |content, _| content,
+    };
+
+    /// Build a self-contained TrueType font whose mapped codepoints share a
+    /// simple rectangular glyph outline reaching down to `glyph_y_min` (in
+    /// 1000-UPEM font units) and exact `post` underline metrics.
+    fn build_synthetic_ttf(
+        family: &str,
+        weight: u16,
+        underline_position: i16,
+        underline_thickness: i16,
+        glyph_y_min: i16,
+        chars: &[char],
+    ) -> Bytes {
+        let encode_utf16be = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(u16::to_be_bytes).collect()
+        };
+
+        let mut sorted_chars: Vec<u32> = chars.iter().map(|&c| c as u32).collect();
+        sorted_chars.sort_unstable();
+        sorted_chars.dedup();
+        let num_glyphs = 2u16; // 0 = .notdef, 1 = test rect glyph
+
+        // head (54 bytes), indexToLocFormat = 1 (long 32-bit loca)
+        let mut head = [0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&50i16.to_be_bytes());
+        head[38..40].copy_from_slice(&glyph_y_min.to_be_bytes());
+        head[40..42].copy_from_slice(&950i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        // hhea (36 bytes)
+        let mut hhea = [0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&860i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-140i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        // maxp (32 bytes)
+        let mut maxp = [0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+        // OS/2 (78 bytes, version 1) for weight class and typographic metrics
+        let mut os2 = [0u8; 78];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass = normal
+        os2[62..64].copy_from_slice(
+            &(if weight >= 600 { 0x20u16 } else { 0x40u16 }).to_be_bytes(),
+        );
+        os2[68..70].copy_from_slice(&860i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-140i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&860u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&140u16.to_be_bytes());
+
+        // post (32 bytes, version 3.0) with exact underlinePosition & underlineThickness
+        let mut post = [0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        post[8..10].copy_from_slice(&underline_position.to_be_bytes());
+        post[10..12].copy_from_slice(&underline_thickness.to_be_bytes());
+
+        // hmtx: 2 glyphs, advance=1000, lsb=50
+        let mut hmtx = Vec::new();
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&1000u16.to_be_bytes());
+            hmtx.extend_from_slice(&50i16.to_be_bytes());
+        }
+
+        // glyf: glyph 0 empty, glyph 1 simple 4-point rectangle (50, glyph_y_min)-(950, 800)
+        let mut glyph1 = Vec::new();
+        glyph1.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+        glyph1.extend_from_slice(&50i16.to_be_bytes()); // xMin
+        glyph1.extend_from_slice(&glyph_y_min.to_be_bytes()); // yMin
+        glyph1.extend_from_slice(&950i16.to_be_bytes()); // xMax
+        glyph1.extend_from_slice(&800i16.to_be_bytes()); // yMax
+        glyph1.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+        glyph1.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+        // 4 on-curve flags (0x01 = ON_CURVE_POINT, 16-bit deltas)
+        glyph1.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        // x deltas: 50 -> 950 (+900) -> 950 (0) -> 50 (-900)
+        for dx in [50i16, 900, 0, -900] {
+            glyph1.extend_from_slice(&dx.to_be_bytes());
+        }
+        // y deltas: y_min -> y_min (0) -> 800 (800 - y_min) -> 800 (0)
+        for dy in [glyph_y_min, 0, 800 - glyph_y_min, 0] {
+            glyph1.extend_from_slice(&dy.to_be_bytes());
+        }
+        while glyph1.len() % 4 != 0 {
+            glyph1.push(0);
+        }
+
+        // loca (long 32-bit offsets for 2 glyphs + sentinel)
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&(glyph1.len() as u32).to_be_bytes());
+
+        // cmap format 12 mapping every char in sorted_chars to glyph 1
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID = Unicode full
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        let sub_len = 16u32 + (sorted_chars.len() as u32) * 12;
+        cmap.extend_from_slice(&12u16.to_be_bytes()); // format 12
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+        cmap.extend_from_slice(&(sorted_chars.len() as u32).to_be_bytes());
+        for cp in sorted_chars {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&1u32.to_be_bytes());
+        }
+
+        // name table (IDs 1=Family, 2=Subfamily, 6=PostScript)
+        let subfam = if weight >= 600 { "Bold" } else { "Regular" };
+        let ps = format!("{}-{subfam}", family.replace(' ', ""));
+        let fam_b = encode_utf16be(family);
+        let sub_b = encode_utf16be(subfam);
+        let ps_b = encode_utf16be(&ps);
+        let str_off = 6u16 + 3 * 12;
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&str_off.to_be_bytes());
+        let mut cur = 0u16;
+        for (nid, b) in [(1u16, &fam_b), (2u16, &sub_b), (6u16, &ps_b)] {
+            name.extend_from_slice(&3u16.to_be_bytes());
+            name.extend_from_slice(&1u16.to_be_bytes());
+            name.extend_from_slice(&0x0409u16.to_be_bytes());
+            name.extend_from_slice(&nid.to_be_bytes());
+            name.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            name.extend_from_slice(&cur.to_be_bytes());
+            cur += b.len() as u16;
+        }
+        name.extend_from_slice(&fam_b);
+        name.extend_from_slice(&sub_b);
+        name.extend_from_slice(&ps_b);
+
+        // SFNT table tags MUST be sorted in ascending ASCII order.
+        let tables: [(&[u8; 4], &[u8]); 10] = [
+            (b"OS/2", &os2),
+            (b"cmap", &cmap),
+            (b"glyf", &glyph1),
+            (b"head", &head),
+            (b"hhea", &hhea),
+            (b"hmtx", &hmtx),
+            (b"loca", &loca),
+            (b"maxp", &maxp),
+            (b"name", &name),
+            (b"post", &post),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&128u16.to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes());
+        out.extend_from_slice(&32u16.to_be_bytes());
+
+        let mut off = 12usize + tables.len() * 16;
+        for (tag, data) in tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(off as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in tables {
+            out.extend_from_slice(data);
+            let pad = (4 - (data.len() % 4)) % 4;
+            out.resize(out.len() + pad, 0);
+        }
+        Bytes::new(out)
+    }
+
+    struct DecoTestWorld {
+        library: LazyHash<Library>,
+        book: LazyHash<FontBook>,
+        fonts: Vec<Font>,
+        main: FileId,
+    }
+
+    impl DecoTestWorld {
+        fn new() -> Self {
+            let mut fonts: Vec<Font> = typst_assets::fonts()
+                .flat_map(|blob| Font::iter(Bytes::new(blob)))
+                .collect();
+
+            let cjk_chars =
+                ['中', '文', '排', '版', '粗', '体', 'あ', '한', '，', '（', '）'];
+            // Models macOS Songti SC / STSong: shallow post.underlinePosition (-0.133em)
+            // intersecting Han bottom strokes (-0.180em) and thin 0.020em thickness.
+            fonts.push(
+                Font::new(
+                    build_synthetic_ttf("MockSongti", 400, -133, 20, -180, &cjk_chars),
+                    0,
+                )
+                .unwrap(),
+            );
+            fonts.push(
+                Font::new(
+                    build_synthetic_ttf("MockSongti", 700, -133, 20, -180, &cjk_chars),
+                    0,
+                )
+                .unwrap(),
+            );
+            // Models a deep CJK font (bottom stroke at -0.240em) with healthy 0.058em stroke.
+            fonts.push(
+                Font::new(
+                    build_synthetic_ttf("MockDeepCJK", 400, -150, 58, -240, &cjk_chars),
+                    0,
+                )
+                .unwrap(),
+            );
+
+            let book = FontBook::from_fonts(&fonts);
+            let library = LibraryBuilder::from_routines(&TEST_ROUTINES).build();
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(book),
+                fonts,
+                main: FileId::new(RootedPath::new(
+                    VirtualRoot::Project,
+                    VirtualPath::new("main.typ").unwrap(),
+                )),
+            }
+        }
+    }
+
+    impl World for DecoTestWorld {
+        fn library(&self) -> &LazyHash<Library> {
+            &self.library
+        }
+        fn book(&self) -> &LazyHash<FontBook> {
+            &self.book
+        }
+        fn main(&self) -> FileId {
+            self.main
+        }
+        fn source(&self, id: FileId) -> FileResult<Source> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn file(&self, id: FileId) -> FileResult<Bytes> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn font(&self, index: usize) -> Option<Font> {
+            self.fonts.get(index).cloned()
+        }
+        fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
+            None
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct LineSegment {
+        x0: f64,
+        x1: f64,
+        y: f64,
+        thickness: f64,
+        paint: Paint,
+    }
+
+    fn collect_line_segments(frame: &Frame, origin: Point, out: &mut Vec<LineSegment>) {
+        for (pos, item) in frame.items() {
+            let next = Point::new(origin.x + pos.x, origin.y + pos.y);
+            match item {
+                FrameItem::Group(group) => collect_line_segments(&group.frame, next, out),
+                FrameItem::Shape(shape, _) => {
+                    if let Geometry::Line(target) = shape.geometry
+                        && target.y.to_pt().abs() < 1e-3
+                        && target.x.to_pt() > 0.0
+                        && let Some(stroke) = &shape.stroke
+                    {
+                        out.push(LineSegment {
+                            x0: next.x.to_pt(),
+                            x1: (next.x + target.x).to_pt(),
+                            y: next.y.to_pt(),
+                            thickness: stroke.thickness.to_pt(),
+                            paint: stroke.paint.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn default_underline_deco() -> Decoration {
+        Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke::default(),
+                offset: Smart::Auto,
+                evade: true,
+                background: false,
+            },
+            extent: Abs::zero(),
+        }
+    }
+
+    fn make_styles(
+        families: Vec<FontFamily>,
+        size_pt: f64,
+        weight: u16,
+        fill: Option<Color>,
+        decos: Vec<Decoration>,
+        hidden: bool,
+    ) -> Styles {
+        let mut styles = Styles::new();
+        styles.set(TextElem::font, FontList::new(families).unwrap());
+        styles.set(TextElem::size, TextSize(Abs::pt(size_pt).into()));
+        styles.set(TextElem::weight, FontWeight::from_number(weight));
+        if let Some(c) = fill {
+            styles.set(TextElem::fill, Paint::Solid(c));
+        }
+        if !decos.is_empty() {
+            styles.set(TextElem::deco, decos.into());
+        }
+        if hidden {
+            styles.set(HideElem::hidden, true);
+        }
+        styles
+    }
+
+    fn shape_run<'a>(
+        world: &DecoTestWorld,
+        base: usize,
+        text: &'a str,
+        styles: StyleChain<'a>,
+        y_offset: Em,
+    ) -> ShapedText<'a> {
+        let size = styles.resolve(TextElem::size);
+        let variant = typst_library::text::variant(styles);
+        let variations = styles.get_cloned(TextElem::variations);
+        let book = world.book();
+        let mut glyphs = Vec::new();
+        for (rel, c) in text.char_indices() {
+            let ch_end = rel + c.len_utf8();
+            let ch_str = &text[rel..ch_end];
+            let font = typst_library::text::families(styles)
+                .filter(|f| f.covers().is_none_or(|cov| cov.is_match(ch_str)))
+                .find_map(|f| {
+                    let id = book.select(f.as_str(), variant)?;
+                    let font = world.font(id)?;
+                    let inst = font.instantiate(variant, size, &variations);
+                    let gid = inst.ttf().glyph_index(c)?;
+                    Some((inst, gid))
+                })
+                .unwrap_or_else(|| panic!("no glyph for {c:?}"));
+            let x_advance = font.0.x_advance(font.1.0).unwrap_or(Em::one());
+            glyphs.push(ShapedGlyph {
+                font: font.0,
+                glyph_id: font.1.0,
+                x_advance,
+                x_offset: Em::zero(),
+                y_offset,
+                size,
+                adjustability: Adjustability::default(),
+                range: base + rel..base + ch_end,
+                safe_to_break: true,
+                c,
+                is_justifiable: false,
+                script: c.script(),
+            });
+        }
+        ShapedText {
+            base,
+            text,
+            dir: Dir::LTR,
+            lang: Lang::CHINESE,
+            region: None,
+            styles,
+            variant,
+            glyphs: Glyphs::from_vec(glyphs),
+        }
+    }
+
+    fn commit_items<'a>(
+        world: &DecoTestWorld,
+        full_text: &'a str,
+        items: Vec<Item<'a>>,
+    ) -> (Frame, Vec<LineSegment>) {
+        let introspector = EmptyIntrospector;
+        let traced = Traced::default();
+        let mut sink = Sink::new();
+        let mut engine = Engine {
+            world: (world as &dyn World).track(),
+            introspector: Protected::new(
+                (&introspector as &dyn typst_library::introspection::Introspector)
+                    .track(),
+            ),
+            traced: traced.track(),
+            sink: sink.track_mut(),
+            route: Route::default(),
+            library: world.library(),
+        };
+
+        let mut line = InlineLine::empty();
+        for (idx, item) in items.into_iter().enumerate() {
+            line.width += item.natural_width();
+            line.items.push(item, LogicalIndex::from_item_index(idx));
+        }
+
+        let config = Config {
+            justify: false,
+            linebreaks: Linebreaks::Simple,
+            first_line_indent: Abs::zero(),
+            hanging_indent: Abs::zero(),
+            align: typst_library::layout::FixedAlignment::Start,
+            font_size: Abs::pt(12.0),
+            dir: Dir::LTR,
+            hyphenate: None,
+            lang: Some(Lang::CHINESE),
+            fallback: true,
+            cjk_latin_spacing: false,
+            costs: typst_library::text::Costs::default(),
+            justification_limits: typst_library::model::JustificationLimits::default(),
+            numbering_marker: None,
+        };
+        let prep = Preparation {
+            text: full_text,
+            config: &config,
+            bidi: None,
+            items: Vec::new(),
+            indices: Vec::new(),
+            spans: SpanMapper::new(),
+        };
+        let mut locator = Locator::root().split();
+        let frame =
+            commit(&mut engine, &prep, &line, line.width, Abs::pt(500.0), &mut locator)
+                .unwrap();
+        let mut segs = Vec::new();
+        collect_line_segments(&frame, Point::zero(), &mut segs);
+        segs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        (frame, segs)
+    }
+
+    #[test]
+    fn cjk_underline_skips_evade_clears_bottom_and_floors_thin_stroke() {
+        let world = DecoTestWorld::new();
+        let styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let text = "中文排版あ한，（）";
+        let shaped = shape_run(&world, 0, text, StyleChain::new(&styles), Em::zero());
+        let expected_width = shaped.width().to_pt();
+        let (frame, segs) = commit_items(&world, text, vec![Item::Text(shaped)]);
+
+        assert_eq!(
+            segs.len(),
+            1,
+            "CJK underline must be one continuous segment: {segs:?}"
+        );
+        assert!((segs[0].x0 - 0.0).abs() < 1e-3);
+        assert!((segs[0].x1 - expected_width).abs() < 1e-3);
+        let offset = segs[0].y - frame.baseline().to_pt();
+        assert!(
+            (offset - 0.25 * 12.0).abs() < 1e-3,
+            "expected CJK offset floor 0.25em (3.0pt), got {offset:.4}pt"
+        );
+        assert!(
+            (segs[0].thickness - 0.05 * 12.0).abs() < 1e-3,
+            "expected CJK thickness floor 0.05em (0.6pt), got {:.4}pt",
+            segs[0].thickness
+        );
+    }
+
+    #[test]
+    fn deep_cjk_font_lowers_offset_past_floor_and_preserves_healthy_thickness() {
+        let world = DecoTestWorld::new();
+        let styles = make_styles(
+            vec![FontFamily::new("MockDeepCJK")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let text = "中文";
+        let shaped = shape_run(&world, 0, text, StyleChain::new(&styles), Em::zero());
+        let (frame, segs) = commit_items(&world, text, vec![Item::Text(shaped)]);
+
+        assert_eq!(segs.len(), 1);
+        let offset = segs[0].y - frame.baseline().to_pt();
+        // glyph bottom is 0.24em + 0.05em clearance = 0.29em > 0.25em floor.
+        assert!(
+            (offset - 0.29 * 12.0).abs() < 1e-3,
+            "expected deep CJK offset 0.29em, got {offset:.4}pt"
+        );
+        assert!(
+            (segs[0].thickness - 0.058 * 12.0).abs() < 1e-3,
+            "healthy CJK thickness 0.058em must be preserved, got {:.4}pt",
+            segs[0].thickness
+        );
+    }
+
+    #[test]
+    fn cross_run_mixed_cjk_latin_bold_unifies_metrics_across_tags_and_order() {
+        let world = DecoTestWorld::new();
+        let mixed_families = vec![
+            FontFamily::with_coverage("New Computer Modern", Some(Covers::LatinInCjk)),
+            FontFamily::new("MockSongti"),
+        ];
+        let reg_styles = make_styles(
+            mixed_families.clone(),
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let bold_styles = make_styles(
+            mixed_families,
+            12.0,
+            700,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+
+        let full = "中文Test粗体Bold";
+        let run1 = shape_run(&world, 0, "中文", StyleChain::new(&reg_styles), Em::zero());
+        let run2 = shape_run(&world, 6, "Test", StyleChain::new(&reg_styles), Em::zero());
+        let run3 =
+            shape_run(&world, 10, "粗体", StyleChain::new(&bold_styles), Em::zero());
+        let run4 =
+            shape_run(&world, 16, "Bold", StyleChain::new(&bold_styles), Em::zero());
+        let dummy_tag = Tag::Start(
+            TextElem::packed(""),
+            TagFlags { introspectable: false, tagged: false },
+        );
+
+        let (frame, segs) = commit_items(
+            &world,
+            full,
+            vec![
+                Item::Text(run1),
+                Item::Text(run2),
+                Item::Tag(&dummy_tag),
+                Item::Text(run3),
+                Item::Text(run4),
+            ],
+        );
+
+        assert!(segs.len() >= 4);
+        let first_y = segs[0].y;
+        let first_thick = segs[0].thickness;
+        for seg in &segs {
+            assert!((seg.y - first_y).abs() < 1e-3, "stair-step: {segs:?}");
+            assert!(
+                (seg.thickness - first_thick).abs() < 1e-3,
+                "thickness jump: {segs:?}"
+            );
+        }
+        for pair in segs.windows(2) {
+            assert!(
+                (pair[1].x0 - pair[0].x1).abs() < 1e-3,
+                "gap between adjacent runs: {segs:?}"
+            );
+        }
+        assert!((first_y - frame.baseline().to_pt() - 0.25 * 12.0).abs() < 1e-3);
+        assert!((first_thick - 0.05 * 12.0).abs() < 1e-3);
+
+        // Order-independence for all-bold mixed runs: CJK+Latin vs Latin+CJK.
+        let r_a1 =
+            shape_run(&world, 0, "粗体", StyleChain::new(&bold_styles), Em::zero());
+        let r_a2 =
+            shape_run(&world, 6, "Bold", StyleChain::new(&bold_styles), Em::zero());
+        let (f_a, s_a) =
+            commit_items(&world, "粗体Bold", vec![Item::Text(r_a1), Item::Text(r_a2)]);
+
+        let r_b1 =
+            shape_run(&world, 0, "Bold", StyleChain::new(&bold_styles), Em::zero());
+        let r_b2 =
+            shape_run(&world, 4, "粗体", StyleChain::new(&bold_styles), Em::zero());
+        let (f_b, s_b) =
+            commit_items(&world, "Bold粗体", vec![Item::Text(r_b1), Item::Text(r_b2)]);
+
+        assert!(
+            ((s_a[0].y - f_a.baseline().to_pt()) - (s_b[0].y - f_b.baseline().to_pt()))
+                .abs()
+                < 1e-3
+        );
+        assert!((s_a[0].thickness - s_b[0].thickness).abs() < 1e-3);
+    }
+
+    #[test]
+    fn explicit_offset_stroke_and_colored_fill_are_respected() {
+        let world = DecoTestWorld::new();
+        let explicit_deco = Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke {
+                    thickness: Smart::Custom(Abs::pt(0.055 * 12.0)),
+                    ..Stroke::default()
+                },
+                offset: Smart::Custom(Abs::pt(0.54 * 12.0)),
+                evade: false,
+                background: false,
+            },
+            extent: Abs::zero(),
+        };
+        let red = Color::from_u8(230, 0, 18, 255);
+        let styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            Some(red.clone()),
+            vec![explicit_deco],
+            false,
+        );
+        let shaped = shape_run(&world, 0, "中文", StyleChain::new(&styles), Em::zero());
+        let (frame, segs) = commit_items(&world, "中文", vec![Item::Text(shaped)]);
+
+        assert_eq!(segs.len(), 1);
+        assert!((segs[0].y - frame.baseline().to_pt() - 0.54 * 12.0).abs() < 1e-3);
+        assert!((segs[0].thickness - 0.055 * 12.0).abs() < 1e-3);
+        assert_eq!(segs[0].paint, Paint::Solid(red));
+
+        // Explicit shallow offset with evade: true still skips CJK contour fragmentation.
+        let shallow_deco = Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke::default(),
+                offset: Smart::Custom(Abs::pt(0.133 * 12.0)),
+                evade: true,
+                background: false,
+            },
+            extent: Abs::zero(),
+        };
+        let shallow_styles = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![shallow_deco],
+            false,
+        );
+        let shaped2 = shape_run(
+            &world,
+            0,
+            "中文排版",
+            StyleChain::new(&shallow_styles),
+            Em::zero(),
+        );
+        let (frame2, segs2) = commit_items(&world, "中文排版", vec![Item::Text(shaped2)]);
+        assert_eq!(segs2.len(), 1, "CJK must not evade even at shallow explicit offset");
+        assert!((segs2[0].y - frame2.baseline().to_pt() - 0.133 * 12.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pure_western_preserves_descender_evade_and_unifies_multi_weight_runs() {
+        let world = DecoTestWorld::new();
+        let lib_styles = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let text = "Running gjpqy wolves";
+        let shaped = shape_run(&world, 0, text, StyleChain::new(&lib_styles), Em::zero());
+        let (frame, segs) = commit_items(&world, text, vec![Item::Text(shaped)]);
+
+        assert!(
+            segs.len() >= 2 && segs.windows(2).any(|w| w[1].x0 - w[0].x1 > 0.5),
+            "pure Western descenders must keep upstream evade gaps: {segs:?}"
+        );
+        let offset = segs[0].y - frame.baseline().to_pt();
+        assert!(
+            (offset - 0.078 * 12.0).abs() < 1e-2,
+            "Libertinus Serif must keep native 0.078em offset, got {offset:.4}pt"
+        );
+        assert!(
+            (segs[0].thickness - 0.04 * 12.0).abs() < 1e-2,
+            "Libertinus Serif must keep native 0.04em thickness, got {:.4}pt",
+            segs[0].thickness
+        );
+
+        // Pure Western Regular + Bold (NewCM10: 0.04em reg vs 0.06em bold, -0.126 vs -0.116).
+        let ncm_reg = make_styles(
+            vec![FontFamily::new("New Computer Modern")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let ncm_bold = make_styles(
+            vec![FontFamily::new("New Computer Modern")],
+            12.0,
+            700,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let r1 = shape_run(&world, 0, "Hello ", StyleChain::new(&ncm_reg), Em::zero());
+        let r2 = shape_run(&world, 6, "World", StyleChain::new(&ncm_bold), Em::zero());
+        let (f2, s2) =
+            commit_items(&world, "Hello World", vec![Item::Text(r1), Item::Text(r2)]);
+        assert_eq!(s2.len(), 2);
+        assert!((s2[0].y - s2[1].y).abs() < 1e-3);
+        assert!((s2[0].thickness - s2[1].thickness).abs() < 1e-3);
+        assert!((s2[0].y - f2.baseline().to_pt() - 0.126 * 12.0).abs() < 1e-2);
+        assert!((s2[0].thickness - 0.04 * 12.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn separate_underlines_and_shifted_superscripts_do_not_bleed_metrics() {
+        let world = DecoTestWorld::new();
+        let cjk_ul = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let plain_space = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![],
+            false,
+        );
+        let west_ul = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+
+        let full = "中文 gjpqy";
+        let r1 = shape_run(&world, 0, "中文", StyleChain::new(&cjk_ul), Em::zero());
+        let r2 = shape_run(&world, 6, " ", StyleChain::new(&plain_space), Em::zero());
+        let r3 = shape_run(&world, 7, "gjpqy", StyleChain::new(&west_ul), Em::zero());
+        let (frame, segs) = commit_items(
+            &world,
+            full,
+            vec![Item::Text(r1), Item::Text(r2), Item::Text(r3)],
+        );
+
+        let baseline = frame.baseline().to_pt();
+        assert!((segs[0].y - baseline - 0.25 * 12.0).abs() < 1e-2);
+        assert!(
+            segs[1..].iter().all(|s| (s.y - baseline - 0.078 * 12.0).abs() < 1e-2),
+            "separate Western underline must stay at native 0.078em: {segs:?}"
+        );
+
+        // Superscript with non-zero y_offset keeps its own vertical plane.
+        let r_base = shape_run(&world, 0, "中文", StyleChain::new(&cjk_ul), Em::zero());
+        let r_sup = shape_run(&world, 6, "4", StyleChain::new(&west_ul), Em::new(0.4));
+        let (f_sup, s_sup) =
+            commit_items(&world, "中文4", vec![Item::Text(r_base), Item::Text(r_sup)]);
+        assert_eq!(s_sup.len(), 2);
+        assert!(
+            s_sup[1].y < s_sup[0].y - 3.0,
+            "raised superscript underline must stay raised above baseline underline: {s_sup:?}"
+        );
+        let _ = f_sup;
+    }
+
+    #[test]
+    fn narrow_unobstructed_latin_run_between_cjk_runs_is_not_dropped() {
+        let world = DecoTestWorld::new();
+        let mixed_families = vec![
+            FontFamily::with_coverage("Libertinus Serif", Some(Covers::LatinInCjk)),
+            FontFamily::new("MockSongti"),
+        ];
+        let styles = make_styles(
+            mixed_families,
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        // "'" is very narrow in serif fonts (~0.18em) and "." / "'" sits between two CJK runs.
+        let full = "中文'排版";
+        let shaped = shape_run(&world, 0, full, StyleChain::new(&styles), Em::zero());
+        let expected_w = shaped.width().to_pt();
+        let (_, segs) = commit_items(&world, full, vec![Item::Text(shaped)]);
+
+        assert!(segs.len() >= 3);
+        let mut end = segs[0].x1;
+        for seg in &segs[1..] {
+            assert!(
+                (seg.x0 - end).abs() < 1e-3,
+                "narrow unobstructed run must not leave a gap: {segs:?}"
+            );
+            end = seg.x1;
+        }
+        assert!((end - expected_w).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extent_applies_only_to_outer_span_edges_and_hidden_or_trimmed_runs_stay_clean() {
+        let world = DecoTestWorld::new();
+        let extent_deco = Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke::default(),
+                offset: Smart::Auto,
+                evade: true,
+                background: false,
+            },
+            extent: Abs::pt(2.0),
+        };
+        let mixed = vec![
+            FontFamily::with_coverage("Libertinus Serif", Some(Covers::LatinInCjk)),
+            FontFamily::new("MockSongti"),
+        ];
+        let s_ext =
+            make_styles(mixed.clone(), 12.0, 400, None, vec![extent_deco.clone()], false);
+        let r1 = shape_run(&world, 0, "中文", StyleChain::new(&s_ext), Em::zero());
+        let r2 = shape_run(&world, 6, "Test", StyleChain::new(&s_ext), Em::zero());
+        let total_w = (r1.width() + r2.width()).to_pt();
+        let (_, segs) =
+            commit_items(&world, "中文Test", vec![Item::Text(r1), Item::Text(r2)]);
+
+        assert_eq!(segs.len(), 2);
+        // Left edge extends by -2pt, interior seam touches cleanly with zero overlap, right edge extends by +2pt.
+        assert!((segs[0].x0 - (-2.0)).abs() < 1e-3, "left extent: {segs:?}");
+        assert!(
+            (segs[0].x1 - segs[1].x0).abs() < 1e-3,
+            "interior seam must not overlap: {segs:?}"
+        );
+        assert!((segs[1].x1 - (total_w + 2.0)).abs() < 1e-3, "right extent: {segs:?}");
+
+        // Hidden run in the middle breaks the span and emits no underline.
+        let s_cjk = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let s_hidden = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            true,
+        );
+        let s_west = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![default_underline_deco()],
+            false,
+        );
+        let rh1 = shape_run(&world, 0, "中文", StyleChain::new(&s_cjk), Em::zero());
+        let rh2 = shape_run(&world, 6, "hide", StyleChain::new(&s_hidden), Em::zero());
+        let rh3 = shape_run(&world, 10, "gjpqy", StyleChain::new(&s_west), Em::zero());
+        let (fh, sh) = commit_items(
+            &world,
+            "中文hidegjpqy",
+            vec![Item::Text(rh1), Item::Text(rh2), Item::Text(rh3)],
+        );
+        let bl = fh.baseline().to_pt();
+        assert!((sh[0].y - bl - 0.25 * 12.0).abs() < 1e-2);
+        assert!(
+            sh[1..].iter().all(|s| (s.y - bl - 0.078 * 12.0).abs() < 1e-2),
+            "hidden run must break span so Western run keeps native 0.078em: {sh:?}"
+        );
+
+        // Fully trimmed trailing whitespace with positive extent emits no phantom segment.
+        let mut trimmed =
+            shape_run(&world, 0, "   ", StyleChain::new(&s_ext), Em::zero());
+        trimmed.glyphs.trim(|g| g.c == ' ');
+        assert!(trimmed.glyphs.is_empty());
+        let (_, st) = commit_items(&world, "   ", vec![Item::Text(trimmed)]);
+        assert!(st.is_empty(), "trimmed whitespace must not emit underline: {st:?}");
+    }
+
+    #[test]
+    fn nested_underlines_track_independently_and_baseline_shift_stays_aligned() {
+        let world = DecoTestWorld::new();
+        let outer = Decoration {
+            line: DecoLine::Underline {
+                stroke: Stroke {
+                    paint: Smart::Custom(Paint::Solid(Color::from_u8(0, 128, 255, 255))),
+                    thickness: Smart::Custom(Abs::pt(2.0)),
+                    ..Stroke::default()
+                },
+                offset: Smart::Auto,
+                evade: false,
+                background: false,
+            },
+            extent: Abs::zero(),
+        };
+        let inner = default_underline_deco();
+
+        let s_both = make_styles(
+            vec![FontFamily::new("MockSongti")],
+            12.0,
+            400,
+            None,
+            vec![outer.clone(), inner],
+            false,
+        );
+        let mut s_outer_shifted = make_styles(
+            vec![FontFamily::new("Libertinus Serif")],
+            12.0,
+            400,
+            None,
+            vec![outer],
+            false,
+        );
+        s_outer_shifted.set(TextElem::baseline, Abs::pt(-2.0).into());
+
+        let r1 = shape_run(&world, 0, "中文", StyleChain::new(&s_both), Em::zero());
+        let r2 =
+            shape_run(&world, 6, "Test", StyleChain::new(&s_outer_shifted), Em::zero());
+        let (frame, segs) =
+            commit_items(&world, "中文Test", vec![Item::Text(r1), Item::Text(r2)]);
+
+        // Expect 2 outer segments (thickness 2.0pt, unified y=baseline+0.25em) + 1 inner segment (0.6pt).
+        let outer_segs: Vec<&LineSegment> =
+            segs.iter().filter(|s| (s.thickness - 2.0).abs() < 1e-3).collect();
+        let inner_segs: Vec<&LineSegment> =
+            segs.iter().filter(|s| (s.thickness - 0.6).abs() < 1e-3).collect();
+        assert_eq!(outer_segs.len(), 2, "outer must span both runs: {segs:?}");
+        assert_eq!(inner_segs.len(), 1, "inner must cover only first run: {segs:?}");
+        assert!(
+            (outer_segs[0].y - outer_segs[1].y).abs() < 1e-3,
+            "outer underline must stay aligned across text(baseline: -2pt): {outer_segs:?}"
+        );
+        assert!((outer_segs[0].y - frame.baseline().to_pt() - 0.25 * 12.0).abs() < 1e-3);
     }
 }

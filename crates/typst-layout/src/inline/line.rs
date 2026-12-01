@@ -562,9 +562,13 @@ pub fn commit(
     let mut top = Abs::zero();
     let mut bottom = Abs::zero();
 
+    // Plan unified cross-run underline metrics across the visual line before
+    // building individual text frames.
+    let underline_plan = plan_line_underlines(line);
+
     // Build the frames and determine the height and baseline.
     let mut frames = vec![];
-    for &(idx, ref item) in line.items.indexed_iter() {
+    for (item_idx, &(idx, ref item)) in line.items.indexed_iter().enumerate() {
         let mut push = |offset: &mut Abs, frame: Frame, idx: LogicalIndex| {
             let width = frame.width();
             top.set_max(frame.baseline());
@@ -596,6 +600,8 @@ pub fn commit(
                     &p.spans,
                     justification_ratio,
                     extra_justification,
+                    underline_plan.as_ref(),
+                    item_idx,
                 );
                 push(&mut offset, frame, idx);
             }
@@ -794,7 +800,7 @@ impl LogicalIndex {
     const END_HYPHEN: Self = Self(usize::MAX);
 
     /// Create a logical index from the index of an item in the [`p.items`](Preparation::items).
-    const fn from_item_index(i: usize) -> Self {
+    pub(super) const fn from_item_index(i: usize) -> Self {
         // This won't overflow because the `idx` comes from a vector which is
         // limited to `isize::MAX` elements.
         Self(i + 1)
