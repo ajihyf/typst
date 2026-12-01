@@ -44,9 +44,9 @@ use crate::World;
 use crate::diag::{Hint, HintedStrResult, SourceResult, StrResult, bail, warning};
 use crate::engine::Engine;
 use crate::foundations::{
-    Args, Array, Cast, Construct, Content, Dict, Fold, IntoValue, NativeElement, Never,
-    NoneValue, Packed, PlainText, Regex, Repr, Resolve, Scope, Set, Smart, Str,
-    StyleChain, cast, dict, elem,
+    Args, Array, AutoValue, Cast, Construct, Content, Dict, Fold, IntoValue,
+    NativeElement, Never, NoneValue, Packed, PlainText, Regex, Repr, Resolve, Scope, Set,
+    Smart, Str, StyleChain, cast, dict, elem,
 };
 use crate::layout::{Abs, Axis, Dir, Em, Length, Ratio, Rel};
 use crate::math::{EquationElem, MathSize};
@@ -849,6 +849,21 @@ pub struct TextElem {
     #[ghost]
     pub variations: FontVariations,
 
+    /// Whether to synthesize missing bold and italic font variants.
+    ///
+    /// When set to `{none}` (the default), Typst renders only native font faces
+    /// and variable font axes without synthetic styling. When set to `{auto}`,
+    /// Typst automatically applies a fill-matched stroke (`0.02857em`, unless
+    /// an explicit @text.stroke[`stroke`] is already set) for bold requests and
+    /// a `-15deg` baseline-anchored slant for italic/oblique requests whenever
+    /// the resolved font lacks a native bold or italic/oblique variant.
+    ///
+    /// You can also pass a dictionary with optional `bold` and `italic`
+    /// booleans to toggle each synthesis independently.
+    #[fold]
+    #[ghost]
+    pub synthesize: TextSynthesize,
+
     /// Content in which all text is styled according to the other arguments.
     #[external]
     #[required]
@@ -1565,6 +1580,76 @@ cast! {
     },
 }
 
+/// Controls automatic synthesis of missing bold and italic font variants.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct TextSynthesize {
+    bold: Option<bool>,
+    italic: Option<bool>,
+}
+
+impl TextSynthesize {
+    /// Disable both synthetic bold and synthetic italic.
+    pub const NONE: Self = Self { bold: Some(false), italic: Some(false) };
+
+    /// Enable both synthetic bold and synthetic italic.
+    pub const AUTO: Self = Self { bold: Some(true), italic: Some(true) };
+
+    /// Create a synthesis configuration with optional bold and italic flags.
+    pub const fn new(bold: Option<bool>, italic: Option<bool>) -> Self {
+        Self { bold, italic }
+    }
+
+    /// Whether synthetic bold is enabled.
+    #[must_use]
+    pub const fn bold(self) -> bool {
+        match self.bold {
+            Some(v) => v,
+            None => false,
+        }
+    }
+
+    /// Whether synthetic italic is enabled.
+    #[must_use]
+    pub const fn italic(self) -> bool {
+        match self.italic {
+            Some(v) => v,
+            None => false,
+        }
+    }
+}
+
+impl Fold for TextSynthesize {
+    #[inline]
+    fn fold(self, outer: Self) -> Self {
+        Self {
+            bold: self.bold.or(outer.bold),
+            italic: self.italic.or(outer.italic),
+        }
+    }
+}
+
+cast! {
+    TextSynthesize,
+    self => match (self.bold(), self.italic()) {
+        (false, false) => NoneValue.into_value(),
+        (true, true) => AutoValue.into_value(),
+        (bold, italic) => dict![
+            "bold" => bold,
+            "italic" => italic,
+        ].into_value(),
+    },
+    _: NoneValue => Self::NONE,
+    _: AutoValue => Self::AUTO,
+    mut v: Dict => {
+        let ret = Self {
+            bold: v.take("bold").ok().map(|v| v.cast()).transpose()?,
+            italic: v.take("italic").ok().map(|v| v.cast()).transpose()?,
+        };
+        v.finish(&["bold", "italic"])?;
+        ret
+    },
+}
+
 /// Whether a codepoint is Unicode `Default_Ignorable`.
 pub fn is_default_ignorable(c: char) -> bool {
     /// The set of Unicode default ignorables.
@@ -1626,5 +1711,65 @@ mod tests {
         assert_eq!(tag(&[0x21]), Some(*b"!   "));
         assert_eq!(tag(&[0x7E]), Some(*b"~   "));
         assert_eq!(tag(&[0x7F]), None);
+    }
+
+    #[test]
+    fn test_text_synthesize_casting_and_folding() {
+        // Default is disabled (`none`).
+        let default = TextSynthesize::default();
+        assert!(!default.bold());
+        assert!(!default.italic());
+        assert_eq!(default.into_value(), NoneValue.into_value());
+
+        // `none` and `auto` cast and round-trip.
+        let none = NoneValue.into_value().cast::<TextSynthesize>().unwrap();
+        assert_eq!(none, TextSynthesize::NONE);
+        assert_eq!(none.into_value(), NoneValue.into_value());
+
+        let auto = AutoValue.into_value().cast::<TextSynthesize>().unwrap();
+        assert_eq!(auto, TextSynthesize::AUTO);
+        assert!(auto.bold());
+        assert!(auto.italic());
+        assert_eq!(auto.into_value(), AutoValue.into_value());
+
+        // Partial dictionary casts and folds cleanly over `auto` and `none`.
+        let bold_only =
+            dict!["bold" => true].into_value().cast::<TextSynthesize>().unwrap();
+        assert!(bold_only.bold());
+        assert!(!bold_only.italic());
+        assert_eq!(
+            bold_only.into_value(),
+            dict!["bold" => true, "italic" => false].into_value(),
+        );
+
+        let disable_bold =
+            dict!["bold" => false].into_value().cast::<TextSynthesize>().unwrap();
+        let folded = disable_bold.fold(TextSynthesize::AUTO);
+        assert!(!folded.bold());
+        assert!(folded.italic());
+        assert_eq!(
+            folded.into_value(),
+            dict!["bold" => false, "italic" => true].into_value(),
+        );
+
+        // `none` overrides `auto` when folded, and vice versa.
+        assert_eq!(TextSynthesize::NONE.fold(TextSynthesize::AUTO), TextSynthesize::NONE);
+        assert_eq!(TextSynthesize::AUTO.fold(TextSynthesize::NONE), TextSynthesize::AUTO);
+
+        // Full `(bold: true, italic: true)` canonicalizes to `auto`.
+        let both = dict!["bold" => true, "italic" => true]
+            .into_value()
+            .cast::<TextSynthesize>()
+            .unwrap();
+        assert_eq!(both.into_value(), AutoValue.into_value());
+
+        // Unknown keys and invalid types are rejected.
+        assert!(
+            dict!["unknown" => true]
+                .into_value()
+                .cast::<TextSynthesize>()
+                .is_err()
+        );
+        assert!(dict!["bold" => 1].into_value().cast::<TextSynthesize>().is_err());
     }
 }

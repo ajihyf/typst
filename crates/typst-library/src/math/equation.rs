@@ -15,7 +15,9 @@ use crate::layout::{
 };
 use crate::math::MathSize;
 use crate::model::{Numbering, Outlinable, ParLine, Refable, Supplement};
-use crate::text::{FontFamily, FontList, FontWeight, LocalName, Locale, TextElem};
+use crate::text::{
+    FontFamily, FontList, FontWeight, LocalName, Locale, TextElem, TextSynthesize,
+};
 
 /// A mathematical equation.
 ///
@@ -195,6 +197,7 @@ impl ShowSet for Packed<EquationElem> {
             out.set(EquationElem::size, MathSize::Text);
         }
         out.set(TextElem::weight, FontWeight::from_number(450));
+        out.set(TextElem::synthesize, TextSynthesize::NONE);
         out.set(
             TextElem::font,
             FontList(vec![FontFamily::new("New Computer Modern Math")]),

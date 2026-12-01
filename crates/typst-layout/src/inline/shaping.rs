@@ -11,13 +11,17 @@ use ttf_parser::gsub::SubstitutionSubtable;
 use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Regex, Smart, StyleChain};
-use typst_library::layout::{Abs, Dir, Em, Frame, FrameItem, Point, Rel, Size};
+use typst_library::layout::{
+    Abs, Angle, Dir, Em, Frame, FrameItem, GroupItem, Point, Rel, Size, Transform,
+};
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
-    DecoLine, FontFamily, FontInstance, FontVariant, FontVariations, Glyph, Lang, Region,
-    ShiftSettings, TextEdgeBounds, TextElem, TextItem, families, features,
-    is_default_ignorable, language, variant,
+    DecoLine, FontAxis, FontFamily, FontInstance, FontStyle, FontVariant, FontVariations,
+    FontWeight, Glyph, Lang, Region, ShiftSettings, StandardAxes, Tag as FontTag,
+    TextEdgeBounds, TextElem, TextItem, families, features, is_default_ignorable,
+    language, variant,
 };
+use typst_library::visualize::FixedStroke;
 use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
@@ -29,6 +33,12 @@ const SHY: char = '\u{ad}';
 const SHY_STR: &str = "\u{ad}";
 const HYPHEN: char = '-';
 const HYPHEN_STR: &str = "-";
+
+/// Stroke thickness in `em` applied when synthesizing faux bold.
+const SYNTHETIC_BOLD_STROKE_EM: f64 = 0.02857;
+/// Horizontal skew angle in degrees applied around the baseline when
+/// synthesizing faux italic (top leans right in Y-down coordinates).
+const SYNTHETIC_ITALIC_SKEW_DEG: f64 = -15.0;
 
 /// The result of shaping text.
 ///
@@ -376,6 +386,14 @@ impl<'a> ShapedText<'a> {
         let fill = self.styles.get_ref(TextElem::fill);
         let stroke = self.styles.resolve(TextElem::stroke);
         let span_offset = self.styles.get(TextElem::span_offset);
+        let synthesize = self.styles.get(TextElem::synthesize);
+        let wants_synthetic_bold = synthesize.bold()
+            && self.variant.weight >= FontWeight::SEMIBOLD
+            && stroke.is_none();
+        let wants_synthetic_italic = synthesize.italic()
+            && matches!(self.variant.style, FontStyle::Italic | FontStyle::Oblique);
+        let custom_variations = (wants_synthetic_bold || wants_synthetic_italic)
+            .then(|| self.styles.get_cloned(TextElem::variations));
 
         let mut i = 0;
         for (group_idx, ((font, y_offset, glyph_size), group)) in self
@@ -457,23 +475,60 @@ impl<'a> ShapedText<'a> {
                 })
                 .collect();
 
+            let needs_fake_bold = wants_synthetic_bold
+                && !has_native_bold(&font)
+                && !custom_variations
+                    .as_ref()
+                    .is_some_and(|cv| explicitly_suppresses_bold(&font, cv));
+            let needs_fake_italic = wants_synthetic_italic
+                && !has_native_italic(&font)
+                && !custom_variations
+                    .as_ref()
+                    .is_some_and(|cv| explicitly_suppresses_italic(&font, cv));
+
+            let item_stroke = if needs_fake_bold {
+                Some(FixedStroke::from_pair(
+                    fill.clone(),
+                    Em::new(SYNTHETIC_BOLD_STROKE_EM).at(glyph_size),
+                ))
+            } else {
+                stroke.clone().map(|s| s.unwrap_or_default())
+            };
+
             let item = TextItem {
                 font,
                 size: glyph_size,
                 lang: self.lang,
                 region: self.region,
                 fill: fill.clone(),
-                stroke: stroke.clone().map(|s| s.unwrap_or_default()),
+                stroke: item_stroke,
                 text: self.text[range.start - self.base..range.end - self.base].into(),
                 glyphs,
             };
 
             let width = item.width();
+            let wrap_text = |text_item: TextItem| {
+                if needs_fake_italic {
+                    let mut inner = Frame::soft(Size::zero());
+                    inner.push(Point::zero(), FrameItem::Text(text_item));
+                    let mut group = GroupItem::new(inner);
+                    group.transform = Transform::skew(
+                        Angle::deg(SYNTHETIC_ITALIC_SKEW_DEG),
+                        Angle::zero(),
+                    );
+                    FrameItem::Group(group)
+                } else {
+                    FrameItem::Text(text_item)
+                }
+            };
+
             if decos.is_empty() {
-                frame.push(pos, FrameItem::Text(item));
+                frame.push(pos, wrap_text(item));
             } else {
-                // Apply line decorations.
-                frame.push(pos, FrameItem::Text(item.clone()));
+                // Apply line decorations outside any synthetic italic skew
+                // group so underlines, overlines, strikethroughs, and
+                // highlights remain unskewed.
+                frame.push(pos, wrap_text(item.clone()));
                 for (deco_idx, deco) in decos.iter().enumerate() {
                     let resolved_underline = underline_plan.and_then(|plan| {
                         plan.get(UnderlineEntryKey { item_idx, group_idx, deco_idx })
@@ -1393,6 +1448,112 @@ fn calculate_adjustability(ctx: &mut ShapingContext, lang: Lang, region: Option<
     }
 }
 
+/// Returns the last explicit custom variation value for `tag`, matching
+/// [`FontVariations::normalized`] precedence where later entries win.
+fn custom_variation_value(custom: &FontVariations, tag: FontTag) -> Option<f32> {
+    custom.0.iter().rev().find(|(t, _)| *t == tag).map(|(_, v)| v.0)
+}
+
+/// Whether `axes`/`static_weight`/`instance_variations` natively satisfy a bold
+/// weight request (`>= 600`), clamping `wght` into the font's declared axis
+/// range when supported before falling back to the static face weight.
+fn font_has_native_bold(
+    axes: &[FontAxis],
+    static_weight: FontWeight,
+    instance_variations: &FontVariations,
+) -> bool {
+    let std_axes = StandardAxes::parse(axes);
+    if let Some(axis) = std_axes.wght {
+        let wght = instance_variations
+            .0
+            .iter()
+            .find(|(tag, _)| *tag == StandardAxes::WGHT)
+            .map_or(axis.default, |(_, val)| val.clamp(axis));
+        return wght.0 >= 600.0;
+    }
+    static_weight >= FontWeight::SEMIBOLD
+}
+
+/// Whether `font` natively satisfies a bold weight request (`>= 600`).
+fn has_native_bold(font: &FontInstance) -> bool {
+    let info = font.font().info();
+    font_has_native_bold(&info.axes, info.variant.weight, font.variations())
+}
+
+/// Whether `axes`/`static_style`/`instance_variations` natively satisfy an
+/// italic or oblique request, clamping `ital`/`slnt` into the font's declared
+/// axis range when supported before falling back to the static face style.
+fn font_has_native_italic(
+    axes: &[FontAxis],
+    static_style: FontStyle,
+    instance_variations: &FontVariations,
+) -> bool {
+    let std_axes = StandardAxes::parse(axes);
+    if std_axes.ital.is_some() || std_axes.slnt.is_some() {
+        if let Some(axis) = std_axes.ital {
+            let ital = instance_variations
+                .0
+                .iter()
+                .find(|(tag, _)| *tag == StandardAxes::ITAL)
+                .map_or(axis.default, |(_, val)| val.clamp(axis));
+            if ital.0 >= 0.5 {
+                return true;
+            }
+        }
+        if let Some(axis) = std_axes.slnt {
+            let slnt = instance_variations
+                .0
+                .iter()
+                .find(|(tag, _)| *tag == StandardAxes::SLNT)
+                .map_or(axis.default, |(_, val)| val.clamp(axis));
+            if slnt.0.abs() >= 1.0 {
+                return true;
+            }
+        }
+        return false;
+    }
+    matches!(static_style, FontStyle::Italic | FontStyle::Oblique)
+}
+
+/// Whether `font` natively satisfies an italic or oblique request.
+fn has_native_italic(font: &FontInstance) -> bool {
+    let info = font.font().info();
+    font_has_native_italic(&info.axes, info.variant.style, font.variations())
+}
+
+/// Whether explicit user `text(variations: (wght: ...))` forced a variable font
+/// below bold weight (`< 600`).
+fn axes_explicitly_suppress_bold(axes: &[FontAxis], custom: &FontVariations) -> bool {
+    let std_axes = StandardAxes::parse(axes);
+    std_axes.wght.is_some()
+        && custom_variation_value(custom, StandardAxes::WGHT).is_some_and(|w| w < 600.0)
+}
+
+fn explicitly_suppresses_bold(font: &FontInstance, custom: &FontVariations) -> bool {
+    axes_explicitly_suppress_bold(&font.font().info().axes, custom)
+}
+
+/// Whether explicit user `text(variations: (ital: 0 / slnt: 0))` forced a
+/// variable font back to upright.
+fn axes_explicitly_suppress_italic(axes: &[FontAxis], custom: &FontVariations) -> bool {
+    let std_axes = StandardAxes::parse(axes);
+    let custom_ital = std_axes
+        .ital
+        .and_then(|_| custom_variation_value(custom, StandardAxes::ITAL));
+    let custom_slnt = std_axes
+        .slnt
+        .and_then(|_| custom_variation_value(custom, StandardAxes::SLNT));
+    let suppressed_ital = custom_ital.is_some_and(|v| v < 0.5);
+    let suppressed_slnt = custom_slnt.is_some_and(|v| v.abs() < 1.0);
+    let requested_ital = custom_ital.is_some_and(|v| v >= 0.5);
+    let requested_slnt = custom_slnt.is_some_and(|v| v.abs() >= 1.0);
+    (suppressed_ital || suppressed_slnt) && !requested_ital && !requested_slnt
+}
+
+fn explicitly_suppresses_italic(font: &FontInstance, custom: &FontVariations) -> bool {
+    axes_explicitly_suppress_italic(&font.font().info().axes, custom)
+}
+
 /// Difference between non-breaking and normal space.
 fn nbsp_delta(font: &FontInstance) -> Option<Em> {
     let space = font.ttf().glyph_index(' ')?.0;
@@ -1850,5 +2011,319 @@ mod tests {
             ),
             serif_metrics,
         );
+    }
+
+    impl TestWorld {
+        fn regular_only() -> Self {
+            let fonts: Vec<Font> = typst_assets::fonts()
+                .flat_map(|blob| Font::iter(Bytes::new(blob)))
+                .filter(|font| {
+                    let v = font.info().variant;
+                    v.weight == FontWeight::REGULAR && v.style == FontStyle::Normal
+                })
+                .collect();
+            let book = FontBook::from_fonts(&fonts);
+            let library = LibraryBuilder::from_routines(&TEST_ROUTINES).build();
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(book),
+                fonts,
+                main: FileId::new(RootedPath::new(
+                    VirtualRoot::Project,
+                    VirtualPath::new("main.typ").unwrap(),
+                )),
+            }
+        }
+    }
+
+    fn build_shaped_frame(world: &TestWorld, text: &str, styles: &Styles) -> Frame {
+        let introspector = EmptyIntrospector;
+        let traced = Traced::default();
+        let mut sink = Sink::new();
+        let engine = Engine {
+            world: (world as &dyn World).track(),
+            introspector: Protected::new(
+                (&introspector as &dyn typst_library::introspection::Introspector)
+                    .track(),
+            ),
+            traced: traced.track(),
+            sink: sink.track_mut(),
+            route: Route::default(),
+            library: world.library(),
+        };
+        let chain = StyleChain::new(styles);
+        let shaped = shape(&engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
+        let spans = SpanMapper::new();
+        shaped.build(&engine, &spans, 0.0, Abs::zero(), None, 0)
+    }
+
+    fn collect_text_and_shapes(
+        frame: &Frame,
+        inherited_skew: bool,
+        texts: &mut Vec<(TextItem, bool)>,
+        shape_skews: &mut Vec<bool>,
+    ) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => {
+                    let skewed = inherited_skew || group.transform.kx.get().abs() > 0.1;
+                    collect_text_and_shapes(&group.frame, skewed, texts, shape_skews);
+                }
+                FrameItem::Text(text) => texts.push((text.clone(), inherited_skew)),
+                FrameItem::Shape(..) => shape_skews.push(inherited_skew),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn text_synthesize_adaptive_bold_italic_decorations_and_overrides() {
+        use smallvec::smallvec;
+        use typst_library::foundations::{ShowSet, Smart};
+        use typst_library::math::EquationElem;
+        use typst_library::text::{Decoration, TextSize, TextSynthesize};
+        use typst_library::visualize::{Color, Paint, Stroke};
+
+        let single_face = TestWorld::regular_only();
+        let full_family = TestWorld::new();
+        let red: Paint = Color::from_u8(0xe6, 0x00, 0x12, 0xff).into();
+
+        let make_styles = |synthesize: Option<TextSynthesize>,
+                           explicit_stroke: Option<Stroke>,
+                           with_underline: bool| {
+            let mut styles = Styles::new();
+            styles.set(
+                TextElem::font,
+                FontList::new(vec![FontFamily::new("Libertinus Serif")]).unwrap(),
+            );
+            styles.set(TextElem::fallback, false);
+            styles.set(TextElem::size, TextSize(Abs::pt(14.0).into()));
+            styles.set(TextElem::weight, FontWeight::BOLD);
+            styles.set(TextElem::style, FontStyle::Italic);
+            styles.set(TextElem::fill, red.clone());
+            if let Some(synth) = synthesize {
+                styles.set(TextElem::synthesize, synth);
+            }
+            if let Some(stroke) = explicit_stroke {
+                styles.set(TextElem::stroke, Some(stroke));
+            }
+            if with_underline {
+                styles.set(
+                    TextElem::deco,
+                    smallvec![Decoration {
+                        line: DecoLine::Underline {
+                            stroke: Default::default(),
+                            offset: Smart::Auto,
+                            evade: false,
+                            background: false,
+                        },
+                        extent: Abs::zero(),
+                    }],
+                );
+            }
+            styles
+        };
+
+        // 1) Default (`none`): never synthesizes stroke or skew.
+        let default_frame =
+            build_shaped_frame(&single_face, "Probe", &make_styles(None, None, false));
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&default_frame, false, &mut texts, &mut shapes);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].0.stroke.is_none());
+        assert!(!texts[0].1);
+
+        // 2) `auto` on single-weight/single-style font: fill-matched 0.02857em stroke,
+        // -15deg skew group on text, and unskewed underline shape outside the group.
+        let synth_frame = build_shaped_frame(
+            &single_face,
+            "Probe",
+            &make_styles(Some(TextSynthesize::AUTO), None, true),
+        );
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&synth_frame, false, &mut texts, &mut shapes);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].1, "single-style font must be skewed");
+        let stroke = texts[0].0.stroke.as_ref().expect("synthetic bold stroke");
+        assert_eq!(stroke.paint, red);
+        assert!(
+            (stroke.thickness.to_pt() - 0.02857 * 14.0).abs() < 1e-4,
+            "unexpected stroke thickness: {:?}",
+            stroke.thickness
+        );
+        assert!(!shapes.is_empty(), "underline shape must be emitted");
+        assert!(shapes.iter().all(|skewed| !*skewed), "underline must never be skewed");
+
+        // 3) `auto` on full font family with native Bold Italic: zero synthetic stroke or skew.
+        let native_frame = build_shaped_frame(
+            &full_family,
+            "Probe",
+            &make_styles(Some(TextSynthesize::AUTO), None, false),
+        );
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&native_frame, false, &mut texts, &mut shapes);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].0.stroke.is_none(), "native bold must not be stroked");
+        assert!(!texts[0].1, "native italic must not be skewed");
+
+        // 4) Explicit `text.stroke` is preserved (not overwritten by synthetic bold).
+        let blue: Paint = Color::from_u8(0x00, 0x00, 0xff, 0xff).into();
+        let explicit_stroke = Stroke {
+            paint: Smart::Custom(blue.clone()),
+            thickness: Smart::Custom(Abs::pt(1.5).into()),
+            ..Default::default()
+        };
+        let explicit_frame = build_shaped_frame(
+            &single_face,
+            "Probe",
+            &make_styles(Some(TextSynthesize::AUTO), Some(explicit_stroke), false),
+        );
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&explicit_frame, false, &mut texts, &mut shapes);
+        assert_eq!(texts.len(), 1);
+        let kept = texts[0].0.stroke.as_ref().expect("explicit stroke kept");
+        assert_eq!(kept.paint, blue);
+        assert!((kept.thickness.to_pt() - 1.5).abs() < 1e-4);
+        assert!(texts[0].1, "italic synthesis still applies alongside explicit stroke");
+
+        // 5) Selective `(bold: true, italic: false)` and `(bold: false, italic: true)`.
+        let bold_only_frame = build_shaped_frame(
+            &single_face,
+            "Probe",
+            &make_styles(Some(TextSynthesize::new(Some(true), Some(false))), None, false),
+        );
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&bold_only_frame, false, &mut texts, &mut shapes);
+        assert!(texts[0].0.stroke.is_some());
+        assert!(!texts[0].1);
+
+        let italic_only_frame = build_shaped_frame(
+            &single_face,
+            "Probe",
+            &make_styles(Some(TextSynthesize::new(Some(false), Some(true))), None, false),
+        );
+        let (mut texts, mut shapes) = (Vec::new(), Vec::new());
+        collect_text_and_shapes(&italic_only_frame, false, &mut texts, &mut shapes);
+        assert!(texts[0].0.stroke.is_none());
+        assert!(texts[0].1);
+
+        // 6) `EquationElem::show_set` turns off synthesis by default over outer `auto`.
+        let outer = make_styles(Some(TextSynthesize::AUTO), None, false);
+        let eq = typst_library::foundations::Packed::new(EquationElem::new(
+            typst_library::foundations::Content::empty(),
+        ));
+        let outer_chain = StyleChain::new(&outer);
+        let eq_styles = eq.show_set(outer_chain);
+        let chained = outer_chain.chain(&eq_styles);
+        assert_eq!(chained.get(TextElem::synthesize), TextSynthesize::NONE);
+
+        // User override inside equation re-enables synthesis over `EquationElem::show_set`.
+        let mut inner_auto = Styles::new();
+        inner_auto.set(TextElem::synthesize, TextSynthesize::AUTO);
+        let re_enabled = chained.chain(&inner_auto);
+        assert_eq!(re_enabled.get(TextElem::synthesize), TextSynthesize::AUTO);
+    }
+
+    #[test]
+    fn variable_font_axis_detection_clamps_ranges_and_respects_custom_overrides() {
+        use smallvec::smallvec;
+        use typst_library::text::AxisValue;
+
+        let axis = |tag: FontTag, min: f32, default: f32, max: f32| FontAxis {
+            tag,
+            min: AxisValue(min),
+            default: AxisValue(default),
+            max: AxisValue(max),
+        };
+        let vars = |entries: &[(FontTag, f32)]| {
+            FontVariations(entries.iter().map(|&(t, v)| (t, AxisValue(v))).collect())
+        };
+
+        // Full `wght` axis (100..900): 700 is native bold, 400 is not.
+        let full_wght = [axis(StandardAxes::WGHT, 100.0, 400.0, 900.0)];
+        assert!(font_has_native_bold(
+            &full_wght,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(!font_has_native_bold(
+            &full_wght,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 400.0)]),
+        ));
+
+        // Limited `wght` axis (100..500): clamped at 500 -> lacks native bold even if 700 requested.
+        let narrow_wght = [axis(StandardAxes::WGHT, 100.0, 400.0, 500.0)];
+        assert!(!font_has_native_bold(
+            &narrow_wght,
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+
+        // Static font ignores stray `wght` variation entries.
+        assert!(!font_has_native_bold(
+            &[],
+            FontWeight::REGULAR,
+            &vars(&[(StandardAxes::WGHT, 700.0)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &[],
+            &vars(&[(StandardAxes::WGHT, 400.0)]),
+        ));
+
+        // Explicit custom `wght: 400` suppresses bold synthesis on a VF with `wght`.
+        assert!(axes_explicitly_suppress_bold(
+            &full_wght,
+            &vars(&[(StandardAxes::WGHT, 400.0)]),
+        ));
+        assert!(!axes_explicitly_suppress_bold(
+            &full_wght,
+            &vars(&[(StandardAxes::WGHT, 400.0), (StandardAxes::WGHT, 700.0)]),
+        ));
+
+        // `ital` and `slnt` axes.
+        let ital_axis = [axis(StandardAxes::ITAL, 0.0, 0.0, 1.0)];
+        assert!(font_has_native_italic(
+            &ital_axis,
+            FontStyle::Normal,
+            &vars(&[(StandardAxes::ITAL, 1.0)]),
+        ));
+        assert!(!font_has_native_italic(
+            &ital_axis,
+            FontStyle::Normal,
+            &vars(&[(StandardAxes::ITAL, 0.0)]),
+        ));
+        assert!(axes_explicitly_suppress_italic(
+            &ital_axis,
+            &vars(&[(StandardAxes::ITAL, 0.0)]),
+        ));
+
+        let slnt_axis = [axis(StandardAxes::SLNT, -12.0, 0.0, 0.0)];
+        assert!(font_has_native_italic(
+            &slnt_axis,
+            FontStyle::Normal,
+            &vars(&[(StandardAxes::SLNT, -10.0)]),
+        ));
+        assert!(!font_has_native_italic(
+            &slnt_axis,
+            FontStyle::Normal,
+            &vars(&[(StandardAxes::SLNT, -0.5)]),
+        ));
+        assert!(axes_explicitly_suppress_italic(
+            &slnt_axis,
+            &vars(&[(StandardAxes::SLNT, 0.0)]),
+        ));
+
+        // Separate italic VF with only `wght` axis falls back to static `FontStyle::Italic`.
+        assert!(font_has_native_italic(
+            &full_wght,
+            FontStyle::Italic,
+            &FontVariations(smallvec![]),
+        ));
+        assert!(!font_has_native_italic(
+            &full_wght,
+            FontStyle::Normal,
+            &FontVariations(smallvec![]),
+        ));
     }
 }
