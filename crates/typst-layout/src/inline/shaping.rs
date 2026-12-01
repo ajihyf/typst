@@ -486,10 +486,10 @@ impl<'a> ShapedText<'a> {
         };
 
         if self.glyphs.is_fully_empty() {
-            // When there are no glyphs, use the vertical metrics of the first
-            // available unrestricted font (skipping fonts with a restricted
-            // `covers` range such as `latin-in-cjk`), falling back to the first
-            // available font only when every family has `covers`.
+            // When there are no glyphs, prefer the first available explicit
+            // font without a restricted `covers` range (such as
+            // `latin-in-cjk`), falling back to the first available explicit
+            // font before resorting to built-in fallback families.
             let world = engine.world;
             let book = world.book();
             let variations = self.styles.get_cloned(TextElem::variations);
@@ -498,15 +498,21 @@ impl<'a> ShapedText<'a> {
                     .and_then(|id| world.font(id))
                     .map(|font| font.instantiate(self.variant, size, &variations))
             };
-            let fams = families(self.styles);
-            if let Some(font) = fams
-                .clone()
+            let explicit = self.styles.get_ref(TextElem::font);
+            let font = explicit
+                .into_iter()
                 .filter(|family| family.covers().is_none())
                 .find_map(&select)
                 .or_else(|| {
-                    fams.filter(|family| family.covers().is_some()).find_map(&select)
+                    explicit
+                        .into_iter()
+                        .filter(|family| family.covers().is_some())
+                        .find_map(&select)
                 })
-            {
+                .or_else(|| {
+                    families(self.styles).skip(explicit.0.len()).find_map(&select)
+                });
+            if let Some(font) = font {
                 expand(&font, TextEdgeBounds::Zero);
             }
         } else {
@@ -1548,6 +1554,7 @@ mod tests {
         html_span_filled: |content, _| content,
     };
 
+    /// Minimal in-memory world backed by embedded test fonts.
     struct TestWorld {
         library: LazyHash<Library>,
         book: LazyHash<FontBook>,
@@ -1695,18 +1702,6 @@ mod tests {
             false,
         );
         assert_eq!(with_missing_base, serif_metrics);
-
-        // When only a restricted font is configured with `fallback: true`, the
-        // built-in unrestricted fallback (`Libertinus Serif`) is selected.
-        let implicit_fallback = measure_empty(
-            &world,
-            vec![FontFamily::with_coverage(
-                mono,
-                Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
-            )],
-            true,
-        );
-        assert_eq!(implicit_fallback, serif_metrics);
     }
 
     #[test]
@@ -1719,20 +1714,35 @@ mod tests {
         let serif_metrics = measure_empty(&world, vec![FontFamily::new(serif)], false);
         assert_ne!(mono_metrics, serif_metrics);
 
-        // When every configured font has `covers` and fallback is disabled,
-        // fall back to the first available font instead of returning zero.
-        let all_restricted = measure_empty(
-            &world,
-            vec![
-                FontFamily::with_coverage(mono, Some(Covers::LatinInCjk)),
-                FontFamily::with_coverage(
-                    serif,
-                    Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
-                ),
-            ],
-            false,
-        );
-        assert_eq!(all_restricted, mono_metrics);
+        // When every explicit font carries `covers` (with default `fallback: true`
+        // or `fallback: false`), fall back to the first available explicit font
+        // rather than letting built-in fallbacks (`Libertinus Serif`) preempt it.
+        for fallback in [false, true] {
+            let all_restricted = measure_empty(
+                &world,
+                vec![
+                    FontFamily::with_coverage(mono, Some(Covers::LatinInCjk)),
+                    FontFamily::with_coverage(
+                        serif,
+                        Some(Covers::Regex(Regex::new("[0-9]").unwrap())),
+                    ),
+                ],
+                fallback,
+            );
+            assert_eq!(all_restricted, mono_metrics);
+
+            // A single explicit font with a full-coverage regex retains its own
+            // metrics under both `fallback: false` and default `fallback: true`.
+            let full_coverage_regex = measure_empty(
+                &world,
+                vec![FontFamily::with_coverage(
+                    mono,
+                    Some(Covers::Regex(Regex::new(r"[\s\S]").unwrap())),
+                )],
+                fallback,
+            );
+            assert_eq!(full_coverage_regex, mono_metrics);
+        }
 
         // Missing first restricted font falls through to the next available restricted font.
         let first_missing_restricted = measure_empty(
@@ -1750,6 +1760,28 @@ mod tests {
             false,
         );
         assert_eq!(first_missing_restricted, serif_metrics);
+
+        // When no explicit font is available at all, built-in fallback is still used
+        // if enabled, and returns zero if disabled.
+        let builtin_fallback = measure_empty(
+            &world,
+            vec![FontFamily::with_coverage(
+                "NonExistent Font Family",
+                Some(Covers::LatinInCjk),
+            )],
+            true,
+        );
+        assert_eq!(builtin_fallback, serif_metrics);
+
+        let no_fallback = measure_empty(
+            &world,
+            vec![FontFamily::with_coverage(
+                "NonExistent Font Family",
+                Some(Covers::LatinInCjk),
+            )],
+            false,
+        );
+        assert_eq!(no_fallback, (Abs::zero(), Abs::zero()));
     }
 
     #[test]
