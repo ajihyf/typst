@@ -823,9 +823,10 @@ impl<'a> ShapedText<'a> {
                 } else {
                     // Layout-only synthetic hyphen (automatic discretionary hyphenation
                     // or repeated line-start hard hyphen): mark `is_synthetic = true`
-                    // and attach the enclosing source span at the break boundary so
-                    // consumers suppress editable text cells (zero caret collisions)
-                    // while still letting source-map-only Inline Atoms union its bounds.
+                    // and record both sides of the break boundary (`break_pos - 1` and
+                    // `break_pos`) in `spans` so consumers suppress editable text cells
+                    // while unioning visual bounds only when the same Inline Atom wraps
+                    // across the break.
                     let text_start = cluster_range.start.saturating_sub(self.base);
                     let text_end =
                         cluster_range.end.saturating_sub(self.base).min(self.text.len());
@@ -833,15 +834,34 @@ impl<'a> ShapedText<'a> {
                         .text
                         .get(text_start..text_end)
                         .map_or_else(EcoString::new, EcoString::from);
-                    let span_probe = if self.text == SHY_STR {
-                        cluster_range.start.saturating_sub(1)
-                    } else {
-                        cluster_range.start
-                    };
-                    let mut single_span = spans.span_at(span_probe);
-                    single_span.1 =
-                        single_span.1.saturating_add(span_offset.saturating_as());
-                    (cluster_range, slice, 0..0, EcoVec::new(), single_span, true)
+                    let before_span = cluster_range.start.checked_sub(1).map(|p| {
+                        let mut s = spans.span_at(p);
+                        s.1 = s.1.saturating_add(span_offset.saturating_as());
+                        s
+                    });
+                    let mut after_span = spans.span_at(cluster_range.start);
+                    after_span.1 =
+                        after_span.1.saturating_add(span_offset.saturating_as());
+                    let mut pieces = EcoVec::new();
+                    if let Some(before) = before_span
+                        && !before.0.is_detached()
+                    {
+                        pieces.push(ClusterSpan {
+                            range: 0..0,
+                            span: before,
+                            is_atomic: false,
+                        });
+                    }
+                    if !after_span.0.is_detached() {
+                        pieces.push(ClusterSpan {
+                            range: 0..slice.len(),
+                            span: after_span,
+                            is_atomic: false,
+                        });
+                    }
+                    let span =
+                        before_span.filter(|s| !s.0.is_detached()).unwrap_or(after_span);
+                    (cluster_range, slice, 0..0, pieces, span, true)
                 };
             let candidate = ShapedCluster {
                 span,

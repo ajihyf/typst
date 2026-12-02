@@ -1436,17 +1436,17 @@ office"#;
         );
 
         // Automatic discretionary hyphenation (`supercalifragilistic`) must set
-        // `is_synthetic = true` while preserving the enclosing source span so
-        // consumers suppress text cells yet still union source-map-only Inline Atoms.
+        // `is_synthetic = true` with both boundary spans (`before`, `after`) so
+        // consumers suppress text cells yet still union wrapping Inline Atoms.
         let auto_shy =
             shy_clusters.iter().find(|c| c.is_synthetic).unwrap_or_else(|| {
                 panic!("missing synthetic auto-hyphenation cluster: {shy_clusters:#?}")
             });
         assert!(!auto_shy.span.0.is_detached(), "{auto_shy:#?}");
-        assert!(auto_shy.spans.is_empty(), "{auto_shy:#?}");
+        assert_eq!(auto_shy.spans.len(), 2, "{auto_shy:#?}");
 
         // Polish repeated line-start hard hyphen must also set `is_synthetic = true`
-        // with a non-detached enclosing span.
+        // with both boundary spans (`range.start - 1` and `range.start`).
         let repeated_hard = clusters
             .iter()
             .find(|c| c.text == "-" && c.is_synthetic)
@@ -1454,7 +1454,7 @@ office"#;
                 panic!("missing synthetic Polish repeated hard hyphen: {clusters:#?}")
             });
         assert!(!repeated_hard.span.0.is_detached(), "{repeated_hard:#?}");
-        assert!(repeated_hard.spans.is_empty(), "{repeated_hard:#?}");
+        assert_eq!(repeated_hard.spans.len(), 2, "{repeated_hard:#?}");
 
         // Custom smart quote `("fi", "fi")` ligated with preceding `f` -> one "ffi"
         // cluster with `[0..1 non-atomic, 1..3 atomic]`.

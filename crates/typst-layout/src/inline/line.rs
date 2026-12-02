@@ -182,7 +182,7 @@ pub fn line<'a>(
         && let Some(base) = pred.items.trailing_text()
         && should_repeat_hyphen(base.lang, full)
         && let Some(hyphen) =
-            ShapedText::hyphen(engine, p.config.fallback, base, trim.shaping, false)
+            ShapedText::hyphen(engine, p.config.fallback, base, range.start, false)
     {
         items.push(Item::Text(hyphen), LogicalIndex::START_HYPHEN);
     }
