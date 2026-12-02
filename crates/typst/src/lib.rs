@@ -753,5 +753,29 @@ Hello#linebreak()#linebreak()World"#;
                 "StickyHeading page mismatch for {empty_wrapper}"
             );
         }
+
+        // Frame::retain must refresh `has_editor_meta` if a caller mutates an
+        // item into an editor-metadata-only soft group.
+        let mut leaf = Frame::soft(typst_library::layout::Size::zero());
+        leaf.set_line_meta(LineMetadata {
+            ascent: Abs::pt(10.0),
+            descent: Abs::pt(2.0),
+            font_size: Abs::pt(12.0),
+            has_visible_content: false,
+            linebreak: None,
+        });
+        let mut parent = Frame::soft(typst_library::layout::Size::zero());
+        parent.push(
+            Point::zero(),
+            FrameItem::Group(typst_library::layout::GroupItem::new(Frame::soft(
+                typst_library::layout::Size::zero(),
+            ))),
+        );
+        assert!(!parent.is_content_empty());
+        parent.retain(|item| {
+            *item = FrameItem::Group(typst_library::layout::GroupItem::new(leaf.clone()));
+            true
+        });
+        assert!(parent.is_content_empty());
     }
 }

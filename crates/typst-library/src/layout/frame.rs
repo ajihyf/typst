@@ -348,7 +348,15 @@ impl Frame {
 
     /// Filters out items in the frame in-place.
     pub fn retain(&mut self, mut filter: impl FnMut(&mut FrameItem) -> bool) {
-        Arc::make_mut(&mut self.items).retain_mut(|(_, item)| filter(item));
+        let mut any_meta = self.line_meta.is_some();
+        Arc::make_mut(&mut self.items).retain_mut(|(_, item)| {
+            let keep = filter(item);
+            if keep && item.has_editor_meta() {
+                any_meta = true;
+            }
+            keep
+        });
+        self.has_editor_meta = any_meta;
     }
 
     /// Whether the given frame should be inlined.

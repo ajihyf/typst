@@ -5,7 +5,8 @@ use typst_library::Feature;
 use typst_library::engine::Engine;
 use typst_library::introspection::{SplitLocator, Tag, TagFlags};
 use typst_library::layout::{
-    Abs, Dir, Em, Fr, Frame, FrameItem, LineMetadata, LinebreakAnchor, Point,
+    Abs, Dir, Em, FixedAlignment, Fr, Frame, FrameItem, LineMetadata, LinebreakAnchor,
+    Point,
 };
 use typst_library::model::ParLineMarker;
 use typst_library::text::{Lang, TextElem, families, variant};
@@ -690,10 +691,16 @@ pub fn commit(
     }
 
     if let Some(acc) = line_meta_acc {
+        let start_punct_pad =
+            if p.config.dir == Dir::LTR && p.config.align == FixedAlignment::Start {
+                line.trailing_punct_shrink.min(remaining.max(Abs::zero()))
+            } else {
+                Abs::zero()
+            };
         let linebreak = line.linebreak.and_then(|i| p.linebreaks.get(i)).map(|lb| {
             let lb_x = match p.config.dir {
                 Dir::RTL => start_offset + align_shift,
-                _ => end_offset + align_shift + line.trailing_punct_shrink,
+                _ => end_offset + align_shift + start_punct_pad,
             };
             let (font_size, ascent, descent) =
                 measure_style_typographic(engine, lb.styles);
