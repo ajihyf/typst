@@ -32,7 +32,7 @@ pub struct Frame {
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
     /// Whether this frame or any descendant frame carries editor metadata
-    /// ([`LineMetadata`], [`GridCellMetadata`], or [`TextRunMetadata`]).
+    /// ([`LineMetadata`], [`TableCellMetadata`], or [`TextRunMetadata`]).
     ///
     /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
     /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
@@ -45,38 +45,27 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FrameEditorMeta {
     Line(LineMetadata),
-    GridCell(GridCellMetadata),
+    TableCell(TableCellMetadata),
     TextRun(TextRunMetadata),
 }
 
-/// The kind of grid cell described by [`GridCellMetadata`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GridCellKind {
-    /// A cell belonging to a [`TableElem`](crate::model::TableElem).
-    Table,
-    /// A cell belonging to a [`GridElem`](crate::layout::GridElem).
-    Grid,
-}
-
-/// Non-visual metadata describing a laid-out grid or table cell slice,
-/// attached to the cell's [`Frame`] when
+/// Non-visual metadata describing a laid-out table cell slice, attached to the
+/// cell's [`Frame`] when
 /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GridCellMetadata {
-    /// Whether this cell belongs to a table or a generic grid.
-    pub kind: GridCellKind,
-    /// The introspectable location of the cell element (`TableCell` or
-    /// `GridCell`), shared across all cross-region slices of the same cell
+pub struct TableCellMetadata {
+    /// The introspectable location of the [`TableCell`](crate::model::TableCell)
+    /// element, shared across all cross-region slices of the same cell
     /// placement.
     pub location: Option<Location>,
-    /// The exact laid-out slot size of this cell slice in the grid, spanning
+    /// The exact laid-out slot size of this cell slice in the table, spanning
     /// its resolved column width (`colspan`) and resolved row height(s) in
     /// this region.
     pub size: Size,
-    /// Logical column index of the cell's origin in the resolved grid (without
+    /// Logical column index of the cell's origin in the resolved table (without
     /// gutter tracks).
     pub x: usize,
-    /// Logical row index of the cell's origin in the resolved grid (without
+    /// Logical row index of the cell's origin in the resolved table (without
     /// gutter tracks).
     pub y: usize,
     /// Logical column span of the cell.
@@ -246,18 +235,18 @@ impl Frame {
         self.editor_meta = Some(Arc::new(FrameEditorMeta::Line(meta)));
     }
 
-    /// Optional non-visual grid/table cell layout metadata, if retained.
-    pub fn grid_cell_meta(&self) -> Option<&GridCellMetadata> {
+    /// Optional non-visual table cell layout metadata, if retained.
+    pub fn table_cell_meta(&self) -> Option<&TableCellMetadata> {
         match self.editor_meta.as_deref() {
-            Some(FrameEditorMeta::GridCell(meta)) => Some(meta),
+            Some(FrameEditorMeta::TableCell(meta)) => Some(meta),
             _ => None,
         }
     }
 
-    /// Attach non-visual grid/table cell layout metadata to this frame.
-    pub fn set_grid_cell_meta(&mut self, meta: GridCellMetadata) {
+    /// Attach non-visual table cell layout metadata to this frame.
+    pub fn set_table_cell_meta(&mut self, meta: TableCellMetadata) {
         self.has_editor_meta = true;
-        self.editor_meta = Some(Arc::new(FrameEditorMeta::GridCell(meta)));
+        self.editor_meta = Some(Arc::new(FrameEditorMeta::TableCell(meta)));
     }
 
     /// Optional non-visual shaped text run metadata, if retained.
@@ -315,7 +304,7 @@ impl Frame {
 
     /// Whether this frame is empty of real items, ignoring soft wrappers
     /// (and clip/transform/parent wrappers around them) retained solely for
-    /// [`LineMetadata`], [`GridCellMetadata`], or [`TextRunMetadata`].
+    /// [`LineMetadata`], [`TableCellMetadata`], or [`TextRunMetadata`].
     ///
     /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
     /// disabled, `has_editor_meta` is always `false`, so this reduces to an
@@ -593,7 +582,7 @@ impl Frame {
                         lb.x += offset.x;
                     }
                 }
-                FrameEditorMeta::GridCell(_) => {}
+                FrameEditorMeta::TableCell(_) => {}
                 FrameEditorMeta::TextRun(run_meta) => {
                     for cluster in &mut run_meta.clusters {
                         cluster.x += offset.x;
@@ -652,7 +641,7 @@ impl Frame {
     /// Arbitrarily transform the contents of the frame.
     pub fn transform(&mut self, transform: Transform) {
         if !self.is_empty() {
-            self.group(|g| g.transform = transform);
+            self.group_preserving_empty_kind(|g| g.transform = transform);
         }
     }
 
@@ -663,7 +652,7 @@ impl Frame {
     /// curve that matches the frame's outline.
     pub fn clip(&mut self, clip_curve: Curve) {
         if !self.is_empty() {
-            self.group(|g| g.clip = Some(clip_curve));
+            self.group_preserving_empty_kind(|g| g.clip = Some(clip_curve));
         }
     }
 
@@ -676,7 +665,22 @@ impl Frame {
     /// become logically ordered immediately after the given location.
     pub fn set_parent(&mut self, parent: FrameParent) {
         if !self.is_empty() {
-            self.group(|g| g.parent = Some(parent));
+            self.group_preserving_empty_kind(|g| g.parent = Some(parent));
+        }
+    }
+
+    /// Wrap the frame's contents in a group like [`Self::group`], preserving
+    /// `self.kind` when the frame only contains non-visual editor metadata
+    /// (`is_content_empty()`) so hard empty blocks keep `FrameKind::Hard`
+    /// identically to when `Feature::EditorMetadata` is disabled.
+    fn group_preserving_empty_kind<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut GroupItem),
+    {
+        let preserved_kind = self.is_content_empty().then_some(self.kind);
+        self.group(f);
+        if let Some(kind) = preserved_kind {
+            self.kind = kind;
         }
     }
 

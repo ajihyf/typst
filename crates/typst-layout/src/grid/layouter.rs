@@ -20,9 +20,9 @@ use typst_syntax::Span;
 use typst_utils::Numeric;
 
 use super::{
-    LineSegment, Rowspan, UnbreakableRowGroup, attach_grid_cell_meta,
+    LineSegment, Rowspan, UnbreakableRowGroup, attach_table_cell_meta,
     generate_line_segments, hline_stroke_at_column, layout_cell, layout_cell_with_meta,
-    vline_stroke_at_row,
+    push_cell_slice, vline_stroke_at_row,
 };
 
 /// Performs grid layout.
@@ -1338,20 +1338,24 @@ impl<'a> GridLayouter<'a> {
             .into_frames();
 
             // HACK: Also consider frames empty if they only contain tags (or
-            // non-visual editor-metadata wrappers containing only tags). Table
-            // and grid cells need to be locatable for pdf accessibility, but
-            // the introspection tags interfere with the layouting.
+            // non-visual editor-metadata wrappers that would have been dropped
+            // or inlined when Feature::EditorMetadata is off). Clipped,
+            // transformed, or parented groups are only treated as empty when
+            // they are strictly `is_editor_meta_only()` (containing zero tags
+            // and zero content), matching upstream behavior where tags make a
+            // frame non-empty so modifier groups stay non-empty.
             fn is_empty_frame(frame: &Frame) -> bool {
                 frame.items().all(|(_, item)| match item {
                     FrameItem::Tag(_) => true,
+                    item if item.is_editor_meta_only() => true,
                     FrameItem::Group(group)
                         if group.label.is_none()
+                            && group.clip.is_none()
+                            && group.transform.is_identity()
+                            && group.parent.is_none()
                             && group.frame.content_hint() == '\0'
-                            && group.frame.has_editor_meta()
-                            && (group.frame.kind().is_soft()
-                                || group.clip.is_some()
-                                || !group.transform.is_identity()
-                                || group.parent.is_some()) =>
+                            && group.frame.kind().is_soft()
+                            && group.frame.has_editor_meta() =>
                     {
                         is_empty_frame(&group.frame)
                     }
@@ -1524,10 +1528,11 @@ impl<'a> GridLayouter<'a> {
                         self.styles,
                         pod,
                         self.row_state.is_being_repeated,
+                        emit_editor_meta,
                     )?;
                     let mut frame = fragment.into_frame();
-                    if emit_editor_meta && let Some(meta) = cell_meta {
-                        attach_grid_cell_meta(&mut frame, meta.into_metadata(size, 0));
+                    if let Some(meta) = cell_meta {
+                        attach_table_cell_meta(&mut frame, meta.into_metadata(size, 0));
                     }
                     let mut pos = offset;
                     if self.is_rtl {
@@ -1586,6 +1591,7 @@ impl<'a> GridLayouter<'a> {
                         self.styles,
                         pod,
                         self.row_state.is_being_repeated,
+                        emit_editor_meta,
                     )?;
                     let mut frames = fragment.into_frames().into_iter();
                     let mut pos = offset;
@@ -1597,30 +1603,14 @@ impl<'a> GridLayouter<'a> {
                     for (slice_index, (output, &slot_height)) in
                         outputs.iter_mut().zip(heights).enumerate()
                     {
-                        let slot_size = Size::new(width, slot_height);
-                        if let Some(mut frame) = frames.next() {
-                            if emit_editor_meta
-                                && (slice_index == 0
-                                    || slot_height > Abs::zero()
-                                    || !frame.is_content_empty())
-                                && let Some(meta) = cell_meta
-                            {
-                                attach_grid_cell_meta(
-                                    &mut frame,
-                                    meta.into_metadata(slot_size, slice_index),
-                                );
-                            }
-                            output.push_frame(pos, frame);
-                        } else if emit_editor_meta
-                            && slot_height > Abs::zero()
-                            && let Some(meta) = cell_meta
-                        {
-                            let mut cont = Frame::soft(slot_size);
-                            cont.set_grid_cell_meta(
-                                meta.into_metadata(slot_size, slice_index),
-                            );
-                            output.push_frame(pos, cont);
-                        }
+                        push_cell_slice(
+                            output,
+                            pos,
+                            frames.next(),
+                            Size::new(width, slot_height),
+                            slice_index,
+                            cell_meta,
+                        );
                     }
                 }
             }

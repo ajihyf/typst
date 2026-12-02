@@ -6,7 +6,7 @@ use typst_library::layout::grid::resolve::Repeatable;
 use typst_library::layout::{Abs, Axes, Frame, Point, Region, Regions, Size, Sizing};
 
 use super::layouter::{Row, points};
-use super::{Cell, GridLayouter, attach_grid_cell_meta, layout_cell_with_meta};
+use super::{Cell, GridLayouter, layout_cell_with_meta, push_cell_slice};
 
 /// All information needed to layout a single rowspan.
 pub struct Rowspan {
@@ -159,6 +159,7 @@ impl GridLayouter<'_> {
             self.styles,
             pod,
             is_being_repeated,
+            emit_editor_meta,
         )?;
         let (current_region, current_header_row_height) = current_region_data.unzip();
 
@@ -201,29 +202,14 @@ impl GridLayouter<'_> {
                 // start at the very top of the region as usual.
                 header_dy
             };
-            let slot_size = Size::new(width, slot_height);
-
-            if let Some(mut frame) = frames.next() {
-                if emit_editor_meta
-                    && (slice_index == 0
-                        || slot_height > Abs::zero()
-                        || !frame.is_content_empty())
-                    && let Some(meta) = cell_meta
-                {
-                    attach_grid_cell_meta(
-                        &mut frame,
-                        meta.into_metadata(slot_size, slice_index),
-                    );
-                }
-                finished.push_frame(Point::new(dx, slice_dy), frame);
-            } else if emit_editor_meta
-                && slot_height > Abs::zero()
-                && let Some(meta) = cell_meta
-            {
-                let mut cont = Frame::soft(slot_size);
-                cont.set_grid_cell_meta(meta.into_metadata(slot_size, slice_index));
-                finished.push_frame(Point::new(dx, slice_dy), cont);
-            }
+            push_cell_slice(
+                finished,
+                Point::new(dx, slice_dy),
+                frames.next(),
+                Size::new(width, slot_height),
+                slice_index,
+                cell_meta,
+            );
         }
 
         Ok(())
