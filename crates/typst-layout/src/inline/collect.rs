@@ -141,7 +141,7 @@ pub fn collect<'a>(
     config: &Config,
     region: Size,
 ) -> SourceResult<(String, Vec<Segment<'a>>, SpanMapper, Vec<CollectedLinebreak<'a>>)> {
-    let record_linebreaks = engine.library.features.is_enabled(Feature::EditorMetadata);
+    let record_editor_meta = engine.library.features.is_enabled(Feature::EditorMetadata);
     let mut collector = Collector::new(2 + children.len());
     let mut quoter = SmartQuoter::new();
 
@@ -157,32 +157,49 @@ pub fn collect<'a>(
 
     for &(child, styles) in children {
         let prev_len = collector.full.len();
+        let mut pushed_spans = false;
 
         if child.is::<SpaceElem>() {
             collector.push_text(" ", styles);
         } else if let Some(elem) = child.to_packed::<TextElem>() {
+            let dir = styles.resolve(TextElem::dir);
+            let embed_prefix = if dir != config.dir {
+                match dir {
+                    Dir::LTR => Some(LTR_EMBEDDING),
+                    Dir::RTL => Some(RTL_EMBEDDING),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut body_len = 0usize;
             collector.build_text(styles, |full| {
-                let dir = styles.resolve(TextElem::dir);
-                if dir != config.dir {
+                if let Some(prefix) = embed_prefix {
                     // Insert "Explicit Directional Embedding".
-                    match dir {
-                        Dir::LTR => full.push_str(LTR_EMBEDDING),
-                        Dir::RTL => full.push_str(RTL_EMBEDDING),
-                        _ => {}
-                    }
+                    full.push_str(prefix);
                 }
 
+                let body_start = full.len();
                 if let Some(case) = styles.get(TextElem::case) {
                     full.push_str(&case.apply(&elem.text));
                 } else {
                     full.push_str(&elem.text);
                 }
+                body_len = full.len() - body_start;
 
                 if dir != config.dir {
                     // Insert "Pop Directional Formatting".
                     full.push_str(POP_EMBEDDING);
                 }
             });
+            if record_editor_meta && dir != config.dir {
+                if let Some(prefix) = embed_prefix {
+                    collector.spans.push(prefix.len(), Span::detached());
+                }
+                collector.spans.push(body_len, child.span());
+                collector.spans.push(POP_EMBEDDING.len(), Span::detached());
+                pushed_spans = true;
+            }
         } else if let Some(elem) = child.to_packed::<HElem>() {
             if elem.amount.is_zero() {
                 continue;
@@ -196,7 +213,7 @@ pub fn collect<'a>(
                 ),
             });
         } else if let Some(elem) = child.to_packed::<LinebreakElem>() {
-            if record_linebreaks {
+            if record_editor_meta {
                 collector.linebreaks.push(CollectedLinebreak {
                     offset: collector.full.len(),
                     span: elem.span(),
@@ -222,6 +239,11 @@ pub fn collect<'a>(
                 collector.push_text(quote, styles);
             } else {
                 collector.push_text(SmartQuotes::fallback(double), styles);
+            }
+            if record_editor_meta {
+                let len = collector.full.len() - prev_len;
+                collector.spans.push_atomic(len, child.span());
+                pushed_spans = true;
             }
         } else if let Some(elem) = child.to_packed::<InlineElem>() {
             collector.push_item(Item::Skip(LTR_ISOLATE));
@@ -263,8 +285,10 @@ pub fn collect<'a>(
             ));
         };
 
-        let len = collector.full.len() - prev_len;
-        collector.spans.push(len, child.span());
+        if !pushed_spans {
+            let len = collector.full.len() - prev_len;
+            collector.spans.push(len, child.span());
+        }
     }
 
     Ok((collector.full, collector.segments, collector.spans, collector.linebreaks))
@@ -331,7 +355,7 @@ impl<'a> Collector<'a> {
 
 /// Maps byte offsets back to spans.
 #[derive(Default)]
-pub struct SpanMapper(Vec<(usize, Span)>);
+pub struct SpanMapper(Vec<(usize, Span, bool)>);
 
 impl SpanMapper {
     /// Create a new span mapper.
@@ -341,20 +365,55 @@ impl SpanMapper {
 
     /// Push a span for a segment with the given length.
     pub fn push(&mut self, len: usize, span: Span) {
-        self.0.push((len, span));
+        self.0.push((len, span, false));
+    }
+
+    /// Push an atomic span segment (such as an expanded smart quote) whose
+    /// shaped glyphs represent one indivisible source token.
+    pub fn push_atomic(&mut self, len: usize, span: Span) {
+        self.0.push((len, span, true));
     }
 
     /// Determine the span at the given byte offset.
     ///
     /// May return a detached span.
     pub fn span_at(&self, offset: usize) -> (Span, u16) {
+        self.span_entry_at(offset).1
+    }
+
+    /// Determine `(entry_index, (span, sub_offset), is_atomic)` at the given
+    /// byte offset.
+    pub fn span_entry_at(&self, offset: usize) -> (usize, (Span, u16), bool) {
         let mut cursor = 0;
-        for &(len, span) in &self.0 {
+        for (entry_idx, &(len, span, is_atomic)) in self.0.iter().enumerate() {
             if (cursor..cursor + len).contains(&offset) {
-                return (span, u16::try_from(offset - cursor).unwrap_or(0));
+                return (
+                    entry_idx,
+                    (span, u16::try_from(offset - cursor).unwrap_or(0)),
+                    is_atomic,
+                );
             }
             cursor += len;
         }
-        (Span::detached(), 0)
+        (usize::MAX, (Span::detached(), 0), false)
+    }
+
+    /// Find the first non-detached `(span, sub_offset)` overlapping `range`,
+    /// if any. Used to skip leading detached BiDi embedding bytes when a
+    /// cluster absorbs them.
+    pub fn first_non_detached_in(&self, range: Range) -> Option<(Span, u16)> {
+        let mut cursor = 0;
+        for &(len, span, _) in &self.0 {
+            let entry_end = cursor + len;
+            if entry_end > range.start && cursor < range.end && !span.is_detached() {
+                let offset = range.start.max(cursor) - cursor;
+                return Some((span, u16::try_from(offset).unwrap_or(0)));
+            }
+            cursor = entry_end;
+            if cursor >= range.end {
+                break;
+            }
+        }
+        None
     }
 }

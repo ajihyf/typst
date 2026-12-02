@@ -3,12 +3,13 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
+use ecow::EcoString;
 use typst_syntax::Span;
 use typst_utils::{LazyHash, Numeric};
 
 use crate::foundations::Label;
 use crate::introspection::{Location, Tag};
-use crate::layout::{Abs, Axes, FixedAlignment, Point, Size, Transform};
+use crate::layout::{Abs, Axes, Dir, FixedAlignment, Point, Size, Transform};
 use crate::model::Destination;
 use crate::text::TextItem;
 use crate::visualize::{Color, Curve, FixedStroke, Geometry, Image, Paint, Shape};
@@ -30,7 +31,7 @@ pub struct Frame {
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
     /// Whether this frame or any descendant frame carries editor metadata
-    /// ([`LineMetadata`] or [`GridCellMetadata`]).
+    /// ([`LineMetadata`], [`GridCellMetadata`], or [`TextRunMetadata`]).
     ///
     /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
     /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
@@ -40,10 +41,11 @@ pub struct Frame {
     editor_meta: Option<Arc<FrameEditorMeta>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FrameEditorMeta {
     Line(LineMetadata),
     GridCell(GridCellMetadata),
+    TextRun(TextRunMetadata),
 }
 
 /// The kind of grid cell described by [`GridCellMetadata`].
@@ -85,6 +87,42 @@ pub struct GridCellMetadata {
     /// Zero-based region slice index of this cell (`0` for its first region;
     /// `>= 1` for continuation slices across region breaks).
     pub slice_index: usize,
+}
+
+/// Non-visual metadata describing the unsplit shaped clusters of a laid-out
+/// text run, attached to the run's [`Frame`] when
+/// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TextRunMetadata {
+    /// True BiDi shaping direction of the run (`Dir::LTR` or `Dir::RTL`).
+    pub dir: Dir,
+    /// Visual left-to-right shaped clusters coalesced before `TextItem`
+    /// `(font, y_offset, size)` splitting or synthetic-italic wrapping.
+    pub clusters: Vec<ShapedCluster>,
+}
+
+/// A single unsplit shaped cluster within a [`TextRunMetadata`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ShapedCluster {
+    /// Source span and byte sub-offset of the cluster's first byte in the
+    /// collected inline text.
+    pub span: (Span, u16),
+    /// Original UTF-8 text slice covered by this cluster.
+    pub text: EcoString,
+    /// Horizontal anchor of the cluster's visual cell relative to the frame's
+    /// left edge.
+    pub x: Abs,
+    /// Baseline Y coordinate of the cluster relative to the frame's top edge.
+    pub baseline: Abs,
+    /// Summed horizontal advance width of all glyphs in this cluster (after
+    /// tracking, spacing, punctuation adjustment, and justification).
+    pub width: Abs,
+    /// Typographic ascent of the cluster's anchor font above `baseline`.
+    pub ascent: Abs,
+    /// Typographic descent of the cluster's anchor font below `baseline`.
+    pub descent: Abs,
+    /// Effective font size of the cluster's anchor glyph.
+    pub font_size: Abs,
 }
 
 /// Non-visual metadata describing a laid-out visual line, attached to the
@@ -200,6 +238,20 @@ impl Frame {
         self.editor_meta = Some(Arc::new(FrameEditorMeta::GridCell(meta)));
     }
 
+    /// Optional non-visual shaped text run metadata, if retained.
+    pub fn text_run_meta(&self) -> Option<&TextRunMetadata> {
+        match self.editor_meta.as_deref() {
+            Some(FrameEditorMeta::TextRun(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Attach non-visual shaped text run metadata to this frame.
+    pub fn set_text_run_meta(&mut self, meta: TextRunMetadata) {
+        self.has_editor_meta = true;
+        self.editor_meta = Some(Arc::new(FrameEditorMeta::TextRun(meta)));
+    }
+
     /// Whether this frame or any descendant frame carries editor metadata.
     pub fn has_editor_meta(&self) -> bool {
         self.has_editor_meta
@@ -228,7 +280,7 @@ impl Frame {
 
     /// Whether this frame is empty of real items, ignoring soft wrappers
     /// (and clip/transform/parent wrappers around them) retained solely for
-    /// [`LineMetadata`] or [`GridCellMetadata`].
+    /// [`LineMetadata`], [`GridCellMetadata`], or [`TextRunMetadata`].
     ///
     /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
     /// disabled, `has_editor_meta` is always `false`, so this reduces to an
@@ -504,11 +556,21 @@ impl Frame {
             if let Some(baseline) = &mut self.baseline {
                 *baseline += offset.y;
             }
-            if let Some(meta) = &mut self.editor_meta
-                && let FrameEditorMeta::Line(line) = Arc::make_mut(meta)
-                && let Some(lb) = &mut line.linebreak
-            {
-                lb.x += offset.x;
+            if let Some(meta) = &mut self.editor_meta {
+                match Arc::make_mut(meta) {
+                    FrameEditorMeta::Line(line_meta) => {
+                        if let Some(lb) = &mut line_meta.linebreak {
+                            lb.x += offset.x;
+                        }
+                    }
+                    FrameEditorMeta::GridCell(_) => {}
+                    FrameEditorMeta::TextRun(run_meta) => {
+                        for cluster in &mut run_meta.clusters {
+                            cluster.x += offset.x;
+                            cluster.baseline += offset.y;
+                        }
+                    }
+                }
             }
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;
@@ -519,11 +581,21 @@ impl Frame {
     /// Move the contents of the frame without changing the baseline.
     pub fn translate_visual(&mut self, offset: Point) {
         if !offset.is_zero() {
-            if let Some(meta) = &mut self.editor_meta
-                && let FrameEditorMeta::Line(line) = Arc::make_mut(meta)
-                && let Some(lb) = &mut line.linebreak
-            {
-                lb.x += offset.x;
+            if let Some(meta) = &mut self.editor_meta {
+                match Arc::make_mut(meta) {
+                    FrameEditorMeta::Line(line_meta) => {
+                        if let Some(lb) = &mut line_meta.linebreak {
+                            lb.x += offset.x;
+                        }
+                    }
+                    FrameEditorMeta::GridCell(_) => {}
+                    FrameEditorMeta::TextRun(run_meta) => {
+                        for cluster in &mut run_meta.clusters {
+                            cluster.x += offset.x;
+                            cluster.baseline += offset.y;
+                        }
+                    }
+                }
             }
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;

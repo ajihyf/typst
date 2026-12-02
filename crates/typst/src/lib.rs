@@ -499,7 +499,9 @@ mod editor_metadata_tests {
     use typst_layout::PagedDocument;
     use typst_library::diag::FileResult;
     use typst_library::foundations::{Bytes, Datetime, Duration};
-    use typst_library::layout::{Abs, Frame, FrameItem, LineMetadata, Point};
+    use typst_library::layout::{
+        Abs, Dir, Frame, FrameItem, LineMetadata, Point, TextRunMetadata,
+    };
     use typst_library::text::{Font, FontBook};
     use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
     use typst_utils::LazyHash;
@@ -578,17 +580,35 @@ mod editor_metadata_tests {
         }
     }
 
+    fn collect_text_run_metas(
+        frame: &Frame,
+        origin: Point,
+        out: &mut Vec<(Point, TextRunMetadata)>,
+    ) {
+        if let Some(meta) = frame.text_run_meta() {
+            out.push((origin, meta.clone()));
+        }
+        for (pos, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                collect_text_run_metas(&group.frame, origin + *pos, out);
+            }
+        }
+    }
+
     #[test]
     fn editor_metadata_is_disabled_by_default() {
         let src = r#"#set page(width: 200pt, height: 200pt, margin: 20pt)
-Hello#linebreak()#linebreak()World"#;
+Hello office#linebreak()#linebreak()World"#;
         let world = FeatureWorld::new(src, Features::none());
         let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
         let mut lines = Vec::new();
+        let mut runs = Vec::new();
         for page in doc.pages() {
             collect_line_metas(&page.frame, Point::zero(), &mut lines);
+            collect_text_run_metas(&page.frame, Point::zero(), &mut runs);
         }
         assert!(lines.is_empty(), "default features must not emit line metadata");
+        assert!(runs.is_empty(), "default features must not emit text run metadata");
     }
 
     #[test]
@@ -1143,5 +1163,140 @@ Hello#linebreak()#linebreak()World"#;
         parent.push_frame(Point::zero(), empty_cell);
         assert!(!parent.is_empty());
         assert!(parent.is_content_empty());
+    }
+
+    #[test]
+    fn editor_metadata_emits_unsplit_clusters_directions_quotes_and_respects_hide() {
+        let src = r#"#set page(width: 320pt, height: 320pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 12pt)
+#block[office]
+#block[q q\u{0301} a a\u{0301}\u{0323}]
+#block[#text(lang: "fr")[a"b"c]]
+#block[#text(lang: "ar")[ffi]]
+#block[#text(lang: "ar")[لا]]
+#block[#set text(dir: rtl); #text(dir: ltr)[office]]
+#block[#hide[hidden]]
+"#;
+        let world =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut runs = Vec::new();
+        collect_text_run_metas(&doc.pages()[0].frame, Point::zero(), &mut runs);
+
+        // Expect 6 visible runs: "office", GPOS marks, French quotes, ar-lang LTR "ffi",
+        // ar-lang RTL "لا", and RTL-block embedded LTR "office".
+        // "#hide[hidden]" must emit zero text_run_meta clusters.
+        assert_eq!(runs.len(), 6, "unexpected text runs: {runs:#?}");
+
+        // 1. "office" -> ["o", "ffi", "c", "e"] in LTR.
+        let (_, office) = &runs[0];
+        assert_eq!(office.dir, Dir::LTR);
+        let office_texts: Vec<&str> =
+            office.clusters.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(office_texts, vec!["o", "ffi", "c", "e"]);
+
+        // 2. GPOS combining marks stay coalesced in one cluster with exact base-width parity.
+        let (_, gpos) = &runs[1];
+        let gpos_texts: Vec<&str> =
+            gpos.clusters.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            gpos_texts,
+            vec!["q", " ", "q\u{0301}", " ", "a", " ", "a\u{0301}\u{0323}"]
+        );
+        assert!(
+            (gpos.clusters[2].width - gpos.clusters[0].width).abs() < Abs::pt(0.05),
+            "q\\u{{0301}} width {:?} drifted from plain q {:?}",
+            gpos.clusters[2].width,
+            gpos.clusters[0].width
+        );
+        assert!(
+            (gpos.clusters[6].width - gpos.clusters[4].width).abs() < Abs::pt(0.05),
+            "a\\u{{0301}}\\u{{0323}} width {:?} drifted from plain a {:?}",
+            gpos.clusters[6].width,
+            gpos.clusters[4].width
+        );
+        assert_eq!(gpos.clusters[2].baseline, gpos.clusters[0].baseline);
+        assert_eq!(gpos.clusters[6].baseline, gpos.clusters[4].baseline);
+
+        // 3. French smart quotes coalesce guillemet + narrow no-break space into single clusters.
+        let (_, french) = &runs[2];
+        let french_texts: Vec<&str> =
+            french.clusters.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(french_texts.len(), 5, "french clusters: {french_texts:?}");
+        assert_eq!(french_texts[0], "a");
+        assert!(french_texts[1].starts_with('«') && french_texts[1].chars().count() == 2);
+        assert_eq!(french_texts[2], "b");
+        assert!(french_texts[3].ends_with('»') && french_texts[3].chars().count() == 2);
+        assert_eq!(french_texts[4], "c");
+        assert_eq!(french.clusters[1].span.1, 0);
+        assert_eq!(french.clusters[3].span.1, 0);
+
+        // 4. `#text(lang: "ar")[ffi]` inside an LTR page has true Dir::LTR and unshifted sub_offset 0.
+        let (_, ar_ffi) = &runs[3];
+        assert_eq!(ar_ffi.dir, Dir::LTR);
+        assert_eq!(ar_ffi.clusters.len(), 1);
+        assert_eq!(
+            ar_ffi.clusters[0]
+                .text
+                .trim_matches(['\u{202A}', '\u{202B}', '\u{202C}']),
+            "ffi"
+        );
+        assert_eq!(
+            ar_ffi.clusters[0].span.1, 0,
+            "bidi embedding must not shift sub_offset"
+        );
+
+        // 5. `#text(lang: "ar")[لا]` inside an LTR page has true Dir::RTL and unshifted sub_offset 0.
+        let (_, ar_la) = &runs[4];
+        assert_eq!(ar_la.dir, Dir::RTL);
+        assert!(!ar_la.clusters.is_empty());
+        assert!(
+            ar_la.clusters.iter().any(|c| c.span.1 == 0),
+            "expected unshifted sub_offset 0 on RTL run: {ar_la:#?}"
+        );
+
+        // 6. `#text(dir: ltr)[office]` inside an RTL block has true Dir::LTR and unshifted offsets.
+        let (_, rtl_embedded_ltr) = &runs[5];
+        assert_eq!(rtl_embedded_ltr.dir, Dir::LTR);
+        let embedded_texts: Vec<&str> = rtl_embedded_ltr
+            .clusters
+            .iter()
+            .map(|c| c.text.trim_matches(['\u{202A}', '\u{202B}', '\u{202C}']))
+            .collect();
+        assert_eq!(embedded_texts, vec!["o", "ffi", "c", "e"]);
+        assert_eq!(rtl_embedded_ltr.clusters[0].span.1, 0);
+        assert_eq!(rtl_embedded_ltr.clusters[1].span.1, 1);
+    }
+
+    #[test]
+    fn editor_metadata_translate_updates_text_run_cluster_anchors() {
+        let src = r#"#set page(width: 200pt, height: 100pt, margin: 10pt)
+#set text(font: "Libertinus Serif", size: 12pt)
+office"#;
+        let world =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut runs = Vec::new();
+        collect_text_run_metas(&doc.pages()[0].frame, Point::zero(), &mut runs);
+        assert_eq!(runs.len(), 1);
+        let original = runs[0].1.clone();
+
+        let mut frame =
+            Frame::soft(typst_library::layout::Size::new(Abs::pt(80.0), Abs::pt(20.0)));
+        frame.set_text_run_meta(original.clone());
+        frame.translate(Point::new(Abs::pt(7.5), Abs::pt(3.25)));
+        let shifted = frame.text_run_meta().expect("retained after translate");
+        assert_eq!(shifted.clusters[0].x, original.clusters[0].x + Abs::pt(7.5));
+        assert_eq!(
+            shifted.clusters[0].baseline,
+            original.clusters[0].baseline + Abs::pt(3.25)
+        );
+        frame.translate_visual(Point::new(Abs::pt(1.5), Abs::pt(2.0)));
+        let shifted2 = frame.text_run_meta().expect("retained after translate_visual");
+        assert_eq!(shifted2.clusters[0].x, original.clusters[0].x + Abs::pt(9.0));
+        assert_eq!(
+            shifted2.clusters[0].baseline,
+            original.clusters[0].baseline + Abs::pt(5.25)
+        );
     }
 }

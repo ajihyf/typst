@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use az::SaturatingAs;
 use comemo::Tracked;
+use ecow::EcoString;
 use rustybuzz::{BufferFlags, Feature, ShapePlan, UnicodeBuffer};
 use ttf_parser::Tag;
 use ttf_parser::gsub::SubstitutionSubtable;
+use typst_library::Feature as CompilerFeature;
 use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Regex, Smart, StyleChain};
 use typst_library::layout::{
-    Abs, Angle, Dir, Em, Frame, FrameItem, GroupItem, Point, Rel, Size, Transform,
+    Abs, Angle, Dir, Em, Frame, FrameItem, GroupItem, Point, Rel, ShapedCluster, Size,
+    TextRunMetadata, Transform,
 };
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
@@ -591,8 +594,158 @@ impl<'a> ShapedText<'a> {
             offset += width;
         }
 
+        if engine.library.features.is_enabled(CompilerFeature::EditorMetadata)
+            && let Some(run_meta) = self.build_text_run_meta(
+                spans,
+                top,
+                size,
+                shift,
+                span_offset,
+                justification_ratio,
+                extra_justification,
+            )
+        {
+            frame.set_text_run_meta(run_meta);
+        }
+
         frame.modify_text(self.styles);
         frame
+    }
+
+    /// Build unsplit shaped cluster metadata for [`CompilerFeature::EditorMetadata`]
+    /// directly from `self.glyphs.all()` before `(font, y_offset, size)`
+    /// splitting or synthetic-italic wrapping.
+    #[allow(clippy::too_many_arguments)]
+    fn build_text_run_meta(
+        &self,
+        spans: &SpanMapper,
+        top: Abs,
+        size: Abs,
+        shift: Abs,
+        span_offset: usize,
+        justification_ratio: f64,
+        extra_justification: Abs,
+    ) -> Option<TextRunMetadata> {
+        let all = self.glyphs.all();
+        if all.is_empty() {
+            return None;
+        }
+
+        let mut clusters = Vec::with_capacity(all.len());
+        let mut cursor_x = Abs::zero();
+        let mut idx = 0;
+        let is_ltr = self.dir.is_positive();
+
+        while idx < all.len() {
+            let first = &all[idx];
+            let (first_entry_idx, _, first_is_atomic) =
+                spans.span_entry_at(first.range.start);
+            let mut cluster_range = first.range.clone();
+            let mut prev_glyph_range = first.range.clone();
+            let cluster_start_x = cursor_x;
+            let mut cluster_width = Abs::zero();
+
+            // Select the base/anchor glyph for baseline, font metrics, and
+            // x_offset: prefer largest advance, breaking ties by smallest
+            // |y_offset|, then first glyph in LTR or last glyph in RTL.
+            let mut anchor_adv = Abs::zero();
+            let mut anchor_y_off_abs = Abs::inf();
+            let mut anchor_x_off = Abs::zero();
+            let mut anchor_y_off = Abs::zero();
+            let mut anchor_idx = idx;
+            let mut has_anchor = false;
+
+            while idx < all.len() {
+                let shaped = &all[idx];
+                if has_anchor {
+                    let same_hb_cluster = shaped.range == prev_glyph_range;
+                    let same_atomic = if first_is_atomic {
+                        let (entry_idx, _, is_atomic) =
+                            spans.span_entry_at(shaped.range.start);
+                        is_atomic && entry_idx == first_entry_idx
+                    } else {
+                        false
+                    };
+                    if !same_hb_cluster && !same_atomic {
+                        break;
+                    }
+                }
+
+                let kept = self.glyphs.kept.contains(&idx);
+                let (adv_abs, x_off_abs) = if kept {
+                    let (justification_left, justification_right) = shaped
+                        .justified_adjustments(
+                            justification_ratio,
+                            extra_justification,
+                            shaped.size,
+                        );
+                    (
+                        (shaped.x_advance + justification_left + justification_right)
+                            .at(shaped.size),
+                        (shaped.x_offset + justification_left).at(shaped.size),
+                    )
+                } else {
+                    (Abs::zero(), Abs::zero())
+                };
+                let y_off_abs = shaped.y_offset.at(size);
+
+                cluster_range.start = cluster_range.start.min(shaped.range.start);
+                cluster_range.end = cluster_range.end.max(shaped.range.end);
+                prev_glyph_range = shaped.range.clone();
+                cluster_width += adv_abs;
+                cursor_x += adv_abs;
+
+                let cand_adv = adv_abs.max(Abs::zero());
+                let cand_y_abs = y_off_abs.abs();
+                let is_better_anchor = !has_anchor
+                    || cand_adv > anchor_adv
+                    || (cand_adv == anchor_adv && cand_y_abs < anchor_y_off_abs)
+                    || (cand_adv == anchor_adv
+                        && cand_y_abs == anchor_y_off_abs
+                        && !is_ltr);
+                if is_better_anchor {
+                    has_anchor = true;
+                    anchor_adv = cand_adv;
+                    anchor_y_off_abs = cand_y_abs;
+                    anchor_x_off = x_off_abs;
+                    anchor_y_off = y_off_abs;
+                    anchor_idx = idx;
+                }
+
+                idx += 1;
+            }
+
+            let anchor = &all[anchor_idx];
+            let (ascent, descent) = measure_typographic_font(&anchor.font, anchor.size);
+            let mut span = spans.span_at(cluster_range.start);
+            if span.0.is_detached()
+                && let Some(non_detached) =
+                    spans.first_non_detached_in(cluster_range.clone())
+            {
+                span = non_detached;
+            }
+            span.1 = span.1.saturating_add(span_offset.saturating_as());
+            let text_start = cluster_range.start.saturating_sub(self.base);
+            let text_end =
+                cluster_range.end.saturating_sub(self.base).min(self.text.len());
+            let text = self
+                .text
+                .get(text_start..text_end)
+                .map_or_else(EcoString::new, EcoString::from);
+
+            clusters.push(ShapedCluster {
+                span,
+                text,
+                x: cluster_start_x + anchor_x_off,
+                baseline: top + shift - anchor_y_off,
+                width: cluster_width,
+                ascent,
+                descent,
+                font_size: anchor.size,
+            });
+        }
+
+        (!clusters.is_empty()).then_some(TextRunMetadata { dir: self.dir, clusters })
     }
 
     /// Computes the width of a run of glyphs relative to the font size,
