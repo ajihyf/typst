@@ -780,24 +780,24 @@ Hello#linebreak()#linebreak()World"#;
     }
 
     #[derive(Debug)]
-    struct CapturedGridCell {
+    struct CapturedTableCell {
         page: usize,
         origin: Point,
-        meta: typst_library::layout::GridCellMetadata,
+        meta: typst_library::layout::TableCellMetadata,
     }
 
-    fn collect_grid_cell_metas(
+    fn collect_table_cell_metas(
         page: usize,
         frame: &Frame,
         origin: Point,
-        out: &mut Vec<CapturedGridCell>,
+        out: &mut Vec<CapturedTableCell>,
     ) {
-        if let Some(meta) = frame.grid_cell_meta() {
-            out.push(CapturedGridCell { page, origin, meta: *meta });
+        if let Some(meta) = frame.table_cell_meta() {
+            out.push(CapturedTableCell { page, origin, meta: *meta });
         }
         for (pos, item) in frame.items() {
             if let FrameItem::Group(group) = item {
-                collect_grid_cell_metas(page, &group.frame, origin + *pos, out);
+                collect_table_cell_metas(page, &group.frame, origin + *pos, out);
             }
         }
     }
@@ -850,9 +850,7 @@ Hello#linebreak()#linebreak()World"#;
     }
 
     #[test]
-    fn editor_metadata_emits_exact_grid_cell_bounds_and_visual_parity() {
-        use typst_library::layout::GridCellKind;
-
+    fn editor_metadata_emits_exact_table_cell_bounds_and_visual_parity() {
         let src = r#"#set page(width: 260pt, height: 260pt, margin: 20pt)
 #set text(size: 10pt)
 #table(
@@ -880,9 +878,9 @@ Hello#linebreak()#linebreak()World"#;
 
         let mut off_cells = Vec::new();
         for (i, page) in doc_off.pages().iter().enumerate() {
-            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut off_cells);
+            collect_table_cell_metas(i, &page.frame, Point::zero(), &mut off_cells);
         }
-        assert!(off_cells.is_empty(), "default features must not emit GridCellMetadata");
+        assert!(off_cells.is_empty(), "default features must not emit TableCellMetadata");
 
         let world_on =
             FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
@@ -895,22 +893,22 @@ Hello#linebreak()#linebreak()World"#;
         let mut sig_on = Vec::new();
         flatten_visual_signature(&doc_off.pages()[0].frame, Point::zero(), &mut sig_off);
         flatten_visual_signature(&doc_on.pages()[0].frame, Point::zero(), &mut sig_on);
-        assert_eq!(sig_on, sig_off, "GridCellMetadata must have zero visual impact");
+        assert_eq!(sig_on, sig_off, "TableCellMetadata must have zero visual impact");
 
-        let mut cells = Vec::new();
-        collect_grid_cell_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut cells);
-        let table_cells: Vec<_> =
-            cells.iter().filter(|c| c.meta.kind == GridCellKind::Table).collect();
-        let grid_cells: Vec<_> =
-            cells.iter().filter(|c| c.meta.kind == GridCellKind::Grid).collect();
+        // Only TableCell emits TableCellMetadata; generic #grid cells are untouched.
+        let mut table_cells = Vec::new();
+        collect_table_cell_metas(
+            0,
+            &doc_on.pages()[0].frame,
+            Point::zero(),
+            &mut table_cells,
+        );
         assert_eq!(table_cells.len(), 6, "unexpected table cells: {table_cells:#?}");
-        assert_eq!(grid_cells.len(), 2, "unexpected grid cells: {grid_cells:#?}");
 
         let find_table = |x: usize, y: usize| {
             table_cells
                 .iter()
                 .find(|c| c.meta.x == x && c.meta.y == y)
-                .copied()
                 .expect("expected table cell")
         };
 
@@ -944,11 +942,7 @@ Hello#linebreak()#linebreak()World"#;
         assert!((r2c0.meta.size.x.to_pt() - 80.0).abs() < 0.05);
         assert!((r2c0.meta.size.y.to_pt() - 30.0).abs() < 0.05);
 
-        // Grid cells also report exact bounds (including empty cell).
-        assert!((grid_cells[1].meta.size.x.to_pt() - 50.0).abs() < 0.05);
-        assert!((grid_cells[1].meta.size.y.to_pt() - 15.0).abs() < 0.05);
-
-        // Incremental comemo recompile keeps GridCellMetadata accurate.
+        // Incremental comemo recompile keeps TableCellMetadata accurate.
         let mut world_inc = world_on;
         world_inc.source.replace(
             "#set page(width: 260pt, height: 260pt, margin: 20pt)\n#table(columns: (90pt, 70pt), rows: (22pt,), [], [X])",
@@ -957,7 +951,7 @@ Hello#linebreak()#linebreak()World"#;
             .output
             .expect("inc compile succeeds");
         let mut inc_cells = Vec::new();
-        collect_grid_cell_metas(
+        collect_table_cell_metas(
             0,
             &doc_inc.pages()[0].frame,
             Point::zero(),
@@ -972,8 +966,6 @@ Hello#linebreak()#linebreak()World"#;
 
     #[test]
     fn editor_metadata_emits_multipage_split_row_and_rowspan_continuation_slices() {
-        use typst_library::layout::GridCellKind;
-
         let long_lines =
             (1..=30).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\\ ");
         let src = format!(
@@ -1015,23 +1007,15 @@ Hello#linebreak()#linebreak()World"#;
 
         let mut cells = Vec::new();
         for (i, page) in doc_on.pages().iter().enumerate() {
-            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut cells);
+            collect_table_cell_metas(i, &page.frame, Point::zero(), &mut cells);
         }
 
         // Empty sibling cell (0, 1) in split body row must emit slices on page 0 and page 1
         // sharing the exact same Location and matching the tall sibling (1, 1) heights.
-        let empty_slices: Vec<_> = cells
-            .iter()
-            .filter(|c| {
-                c.meta.kind == GridCellKind::Table && c.meta.x == 0 && c.meta.y == 1
-            })
-            .collect();
-        let tall_slices: Vec<_> = cells
-            .iter()
-            .filter(|c| {
-                c.meta.kind == GridCellKind::Table && c.meta.x == 1 && c.meta.y == 1
-            })
-            .collect();
+        let empty_slices: Vec<_> =
+            cells.iter().filter(|c| c.meta.x == 0 && c.meta.y == 1).collect();
+        let tall_slices: Vec<_> =
+            cells.iter().filter(|c| c.meta.x == 1 && c.meta.y == 1).collect();
         assert_eq!(empty_slices.len(), tall_slices.len());
         assert!(empty_slices.len() >= 2);
         let shared_loc = empty_slices[0].meta.location.expect("cell location");
@@ -1082,7 +1066,7 @@ Hello#linebreak()#linebreak()World"#;
         assert_eq!(rs_doc.pages().len(), 2);
         let mut rs_cells = Vec::new();
         for (i, page) in rs_doc.pages().iter().enumerate() {
-            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut rs_cells);
+            collect_table_cell_metas(i, &page.frame, Point::zero(), &mut rs_cells);
         }
         let span_slices: Vec<_> =
             rs_cells.iter().filter(|c| c.meta.x == 0 && c.meta.y == 0).collect();
@@ -1097,8 +1081,47 @@ Hello#linebreak()#linebreak()World"#;
     }
 
     #[test]
-    fn editor_metadata_grid_cell_rtl_and_is_content_empty_parity() {
-        use typst_library::layout::{GridCellKind, GridCellMetadata, Size};
+    fn editor_metadata_table_clipped_blank_line_preserves_pagination_parity() {
+        let src = r#"#set page(width: 300pt, height: 160pt, margin: 20pt)
+#set text(size: 10pt)
+#v(100pt)
+#table(
+  columns: (120pt, 120pt),
+  table.cell[
+    #block(clip: true, height: 11pt)[#linebreak()]
+    #block(height: 72pt)[Tall cell content]
+  ],
+  table.cell[Sibling],
+)
+#block(height: 26pt)[After table]"#;
+
+        let world_off = FeatureWorld::new(src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+        let world_on =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+
+        assert_eq!(
+            doc_on.pages().len(),
+            doc_off.pages().len(),
+            "Feature::EditorMetadata must not change table pagination on clipped blank lines"
+        );
+        for (p_off, p_on) in doc_off.pages().iter().zip(doc_on.pages().iter()) {
+            let mut sig_off = Vec::new();
+            let mut sig_on = Vec::new();
+            flatten_visual_signature(&p_off.frame, Point::zero(), &mut sig_off);
+            flatten_visual_signature(&p_on.frame, Point::zero(), &mut sig_on);
+            assert_eq!(sig_on, sig_off, "clipped blank line visual parity mismatch");
+        }
+    }
+
+    #[test]
+    fn editor_metadata_table_cell_rtl_and_is_content_empty_parity() {
+        use typst_library::layout::{Size, TableCellMetadata};
 
         // RTL column positioning matches Typst's RTL cell placement.
         let rtl_src = r#"#set page(width: 240pt, height: 160pt, margin: 20pt)
@@ -1115,7 +1138,7 @@ Hello#linebreak()#linebreak()World"#;
             .output
             .expect("rtl compile succeeds");
         let mut cells = Vec::new();
-        collect_grid_cell_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut cells);
+        collect_table_cell_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut cells);
         assert_eq!(cells.len(), 2);
         let c0 = cells.iter().find(|c| c.meta.x == 0).expect("rtl col 0");
         let c1 = cells.iter().find(|c| c.meta.x == 1).expect("rtl col 1");
@@ -1126,10 +1149,9 @@ Hello#linebreak()#linebreak()World"#;
         assert!((c1.origin.x.to_pt() - 60.0).abs() < 0.05, "c1={c1:?}");
         assert!((c1.meta.size.x.to_pt() - 100.0).abs() < 0.05);
 
-        // Empty GridCellMetadata wrapper frames report is_content_empty() == true.
+        // Empty TableCellMetadata wrapper frames report is_content_empty() == true.
         let mut empty_cell = Frame::soft(Size::new(Abs::pt(50.0), Abs::pt(20.0)));
-        empty_cell.set_grid_cell_meta(GridCellMetadata {
-            kind: GridCellKind::Table,
+        empty_cell.set_table_cell_meta(TableCellMetadata {
             location: None,
             size: Size::new(Abs::pt(50.0), Abs::pt(20.0)),
             x: 0,
