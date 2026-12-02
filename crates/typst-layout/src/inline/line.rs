@@ -14,7 +14,10 @@ use typst_utils::Numeric;
 
 use super::*;
 use crate::inline::linebreak::Trim;
-use crate::inline::shaping::{Adjustability, measure_style_typographic};
+use crate::inline::shaping::{
+    Adjustability, ClusterRangeMeta, find_overlapping_cluster, measure_style_typographic,
+    merge_cluster_into,
+};
 use crate::modifiers::layout_and_modify;
 
 const SHY: char = '\u{ad}';
@@ -603,18 +606,29 @@ pub fn commit(
         plan_line_underlines(line, justification_ratio, extra_justification);
 
     // Build the frames and determine the height and baseline.
-    let mut frames = vec![];
+    let mut entries: Vec<CommitEntry> = Vec::with_capacity(line.items.len());
     for (item_idx, &(idx, ref item)) in line.items.indexed_iter().enumerate() {
-        let mut push = |offset: &mut Abs, frame: Frame, idx: LogicalIndex| {
+        let mut push_frame = |offset: &mut Abs,
+                              frame: Frame,
+                              kind: CommitEntryKind,
+                              idx: LogicalIndex| {
             let width = frame.width();
             top.set_max(frame.baseline());
             bottom.set_max(frame.size().y - frame.baseline());
-            frames.push((*offset, frame, idx));
+            entries.push(CommitEntry { offset: *offset, frame: Some(frame), kind, idx });
             *offset += width;
         };
 
         match &**item {
             Item::Absolute(v, _) => {
+                if emit_editor_meta && !v.is_zero() {
+                    entries.push(CommitEntry {
+                        offset,
+                        frame: None,
+                        kind: CommitEntryKind::Barrier,
+                        idx,
+                    });
+                }
                 offset += *v;
             }
             Item::Fractional(v, elem) => {
@@ -628,8 +642,16 @@ pub fn commit(
                     if let Some(acc) = &mut line_meta_acc {
                         acc.observe_frame(&frame);
                     }
-                    push(&mut offset, frame, idx);
+                    push_frame(&mut offset, frame, CommitEntryKind::Barrier, idx);
                 } else {
+                    if emit_editor_meta && !amount.is_zero() {
+                        entries.push(CommitEntry {
+                            offset,
+                            frame: None,
+                            kind: CommitEntryKind::Barrier,
+                            idx,
+                        });
+                    }
                     offset += amount;
                 }
             }
@@ -637,26 +659,39 @@ pub fn commit(
                 if let Some(acc) = &mut line_meta_acc {
                     acc.observe_text(engine, shaped);
                 }
+                let mut cluster_ranges = Vec::new();
                 let frame = shaped.build(
                     engine,
+                    p.text,
                     &p.spans,
                     justification_ratio,
                     extra_justification,
                     underline_plan.as_ref(),
                     item_idx,
+                    emit_editor_meta.then_some(&mut cluster_ranges),
                 );
-                push(&mut offset, frame, idx);
+                push_frame(
+                    &mut offset,
+                    frame,
+                    CommitEntryKind::TextRun(cluster_ranges),
+                    idx,
+                );
             }
             Item::Frame(frame) => {
                 if let Some(acc) = &mut line_meta_acc {
                     acc.observe_frame(frame);
                 }
-                push(&mut offset, frame.clone(), idx);
+                push_frame(&mut offset, frame.clone(), CommitEntryKind::Barrier, idx);
             }
             Item::Tag(tag) => {
                 let mut frame = Frame::soft(Size::zero());
                 frame.push(Point::zero(), FrameItem::Tag((*tag).clone()));
-                frames.push((offset, frame, idx));
+                entries.push(CommitEntry {
+                    offset,
+                    frame: Some(frame),
+                    kind: CommitEntryKind::Tag,
+                    idx,
+                });
             }
             Item::Skip(_) => {}
         }
@@ -679,15 +714,21 @@ pub fn commit(
     // Ensure that the final frame's items are in logical order rather than in
     // visual order. This is important because it affects the order of elements
     // during introspection and thus things like counters.
-    frames.sort_unstable_by_key(|(_, _, idx)| *idx);
+    entries.sort_unstable_by_key(|entry| entry.idx);
+
+    if emit_editor_meta {
+        coalesce_line_text_runs(&mut entries, p.text);
+    }
 
     let align_shift = p.config.align.position(remaining);
 
     // Construct the line's frame.
-    for (offset, frame, _) in frames {
-        let x = offset + align_shift;
-        let y = top - frame.baseline();
-        output.push_frame(Point::new(x, y), frame);
+    for entry in entries {
+        if let Some(frame) = entry.frame {
+            let x = entry.offset + align_shift;
+            let y = top - frame.baseline();
+            output.push_frame(Point::new(x, y), frame);
+        }
     }
 
     if let Some(acc) = line_meta_acc {
@@ -713,6 +754,118 @@ pub fn commit(
 
     output.set_content_hint(line.eaten);
     Ok(output)
+}
+
+enum CommitEntryKind {
+    TextRun(Vec<ClusterRangeMeta>),
+    Tag,
+    Barrier,
+}
+
+struct CommitEntry {
+    offset: Abs,
+    frame: Option<Frame>,
+    kind: CommitEntryKind,
+    idx: LogicalIndex,
+}
+
+/// Coalesce clusters that split across adjacent `Item::Text` runs (e.g.
+/// cross-script combining marks like `ffi\u{05B0}` / `لا\u{05B0}`, escaped
+/// fallback marks after quotes/shorthands like `a"\u{05B0}b` / `a...\u{05B0}b`,
+/// or cross-style graphemes like `q#emph[\u{0301}]`) into the earlier run's
+/// [`TextRunMetadata`], leaving any fully-absorbed run with an empty
+/// `TextRunMetadata::clusters` vec so consumers know the frame was accounted for.
+fn coalesce_line_text_runs(entries: &mut [CommitEntry], full_text: &str) {
+    let mut prev_text_idx: Option<usize> = None;
+
+    for idx in 0..entries.len() {
+        match &entries[idx].kind {
+            CommitEntryKind::Barrier => {
+                prev_text_idx = None;
+            }
+            CommitEntryKind::Tag => {}
+            CommitEntryKind::TextRun(_) => {
+                let has_meta =
+                    entries[idx].frame.as_ref().and_then(Frame::text_run_meta).is_some();
+                if !has_meta {
+                    prev_text_idx = None;
+                    continue;
+                }
+
+                if let Some(prev_idx) = prev_text_idx {
+                    let (left, right) = entries.split_at_mut(idx);
+                    absorb_overlapping_text_run(
+                        &mut left[prev_idx],
+                        &mut right[0],
+                        full_text,
+                    );
+                }
+
+                let remaining = entries[idx]
+                    .frame
+                    .as_ref()
+                    .and_then(Frame::text_run_meta)
+                    .map_or(0, |meta| meta.clusters.len());
+                if remaining > 0 {
+                    prev_text_idx = Some(idx);
+                }
+            }
+        }
+    }
+}
+
+fn absorb_overlapping_text_run(
+    prev: &mut CommitEntry,
+    cur: &mut CommitEntry,
+    full_text: &str,
+) {
+    let (Some(prev_frame), Some(cur_frame)) = (prev.frame.as_mut(), cur.frame.as_mut())
+    else {
+        return;
+    };
+    let (CommitEntryKind::TextRun(prev_ranges), CommitEntryKind::TextRun(cur_ranges)) =
+        (&mut prev.kind, &mut cur.kind)
+    else {
+        return;
+    };
+    let x_delta = cur.offset - prev.offset;
+    let y_delta = prev_frame.baseline() - cur_frame.baseline();
+    let (Some(prev_meta), Some(cur_meta)) =
+        (prev_frame.text_run_meta_mut(), cur_frame.text_run_meta_mut())
+    else {
+        return;
+    };
+
+    let mut kept_clusters = Vec::with_capacity(cur_meta.clusters.len());
+    let mut kept_ranges = Vec::with_capacity(cur_ranges.len());
+    let mut absorbed_any = false;
+
+    for (cluster, range) in
+        cur_meta.clusters.iter().cloned().zip(cur_ranges.iter().cloned())
+    {
+        if let Some(target_idx) =
+            find_overlapping_cluster(&prev_meta.clusters, prev_ranges, &cluster, &range)
+        {
+            merge_cluster_into(
+                &mut prev_meta.clusters[target_idx],
+                &mut prev_ranges[target_idx],
+                &cluster,
+                &range,
+                x_delta,
+                y_delta,
+                full_text,
+            );
+            absorbed_any = true;
+        } else {
+            kept_clusters.push(cluster);
+            kept_ranges.push(range);
+        }
+    }
+
+    if absorbed_any {
+        cur_meta.clusters = kept_clusters;
+        *cur_ranges = kept_ranges;
+    }
 }
 
 #[derive(Default)]

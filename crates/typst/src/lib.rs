@@ -500,7 +500,7 @@ mod editor_metadata_tests {
     use typst_library::diag::FileResult;
     use typst_library::foundations::{Bytes, Datetime, Duration};
     use typst_library::layout::{
-        Abs, Dir, Frame, FrameItem, LineMetadata, Point, TextRunMetadata,
+        Abs, Dir, Frame, FrameItem, LineMetadata, Point, ShapedCluster, TextRunMetadata,
     };
     use typst_library::text::{Font, FontBook};
     use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
@@ -1297,6 +1297,101 @@ office"#;
         assert_eq!(
             shifted2.clusters[0].baseline,
             original.clusters[0].baseline + Abs::pt(5.25)
+        );
+    }
+
+    #[test]
+    fn editor_metadata_coalesces_cross_run_graphemes_and_preserves_multi_span_clusters() {
+        let src = r#"#set page(width: 320pt, height: 360pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 12pt)
+#let w = [f]
+#let m = [\u{0301}]
+#block[#w#w]
+#block[#[f]#[fi]]
+#block[q#emph[\u{0301}]]
+#block[#text(lang: "fr")[a"\u{05B0}b]]
+#block[a...\u{05B0}b]
+#block[ب\u{064E}\u{0670}]
+#block[#m#text(fill: red)[#m]]
+#block[q#h(20pt)\u{0301}]
+"#;
+        let world =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut all_runs = Vec::new();
+        collect_text_run_metas(&doc.pages()[0].frame, Point::zero(), &mut all_runs);
+        let non_empty: Vec<&TextRunMetadata> = all_runs
+            .iter()
+            .map(|(_, m)| m)
+            .filter(|m| !m.clusters.is_empty())
+            .collect();
+
+        // Find runs by their cluster text signatures.
+        let find_cluster = |needle: &str| {
+            non_empty
+                .iter()
+                .flat_map(|r| r.clusters.iter())
+                .find(|c| c.text == needle)
+                .unwrap_or_else(|| panic!("missing cluster {needle:?} in {non_empty:#?}"))
+        };
+
+        // 1. `#let w = [f]; #w#w` emits one "ff" ligature cluster with TWO distinct ClusterSpans.
+        let ff = find_cluster("ff");
+        assert_eq!(ff.spans.len(), 2, "expected 2 pieces for #w#w: {ff:#?}");
+        assert_eq!(ff.spans[0].range, 0..1);
+        assert_eq!(ff.spans[1].range, 1..2);
+
+        // 2. `#[f]#[fi]` emits one "ffi" ligature cluster with TWO ClusterSpans (`0..1` and `1..3`).
+        let ffi = find_cluster("ffi");
+        assert_eq!(ffi.spans.len(), 2, "expected 2 pieces for #[f]#[fi]: {ffi:#?}");
+        assert_eq!(ffi.spans[0].range, 0..1);
+        assert_eq!(ffi.spans[1].range, 1..3);
+        assert_ne!(ffi.spans[0].span.0, ffi.spans[1].span.0);
+
+        // 3. `q#emph[\u{0301}]` coalesces across runs into one "q\u{0301}" cluster with 2 spans.
+        let q_emph = find_cluster("q\u{0301}");
+        assert_eq!(q_emph.spans.len(), 2, "expected 2 pieces for q#emph: {q_emph:#?}");
+        assert_eq!(q_emph.spans[0].range, 0..1);
+        assert_eq!(q_emph.spans[1].range, 1..3);
+
+        // 4. French `a"\u{05B0}b` and `a...\u{05B0}b` coalesce fallback escaped Hebrew mark.
+        let fr_mark = find_cluster("«\u{202F}\u{05B0}");
+        assert_eq!(
+            fr_mark.spans.len(),
+            2,
+            "expected 2 pieces for French quote+mark: {fr_mark:#?}"
+        );
+        assert!(fr_mark.spans[0].is_atomic);
+        let sh_mark = find_cluster("…\u{05B0}");
+        assert_eq!(
+            sh_mark.spans.len(),
+            2,
+            "expected 2 pieces for shorthand+mark: {sh_mark:#?}"
+        );
+
+        // 5. RTL font-fallback `ب\u{064E}\u{0670}` coalesces into a single cluster.
+        let ar_clusters: Vec<&ShapedCluster> = non_empty
+            .iter()
+            .flat_map(|r| r.clusters.iter())
+            .filter(|c| c.text.contains('\u{0628}') || c.text.contains('\u{0670}'))
+            .collect();
+        assert_eq!(
+            ar_clusters.len(),
+            1,
+            "expected 1 coalesced Arabic cluster: {ar_clusters:#?}"
+        );
+        assert_eq!(ar_clusters[0].text, "ب\u{064E}\u{0670}");
+
+        // 6. `#m#text(fill: red)[#m]` stays isolated (2 clusters) + `q#h(20pt)\u{0301}` stays isolated (1 more `\u{0301}` cluster).
+        let bare_acutes: Vec<&ShapedCluster> = non_empty
+            .iter()
+            .flat_map(|r| r.clusters.iter())
+            .filter(|c| c.text == "\u{0301}")
+            .collect();
+        assert_eq!(
+            bare_acutes.len(),
+            3,
+            "expected 2 isolated #m clusters + 1 post-h(20pt) cluster: {bare_acutes:#?}"
         );
     }
 }

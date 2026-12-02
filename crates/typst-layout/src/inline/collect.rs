@@ -1,9 +1,12 @@
+use az::SaturatingAs;
+use ecow::EcoVec;
 use typst_library::Feature;
 use typst_library::diag::warning;
 use typst_library::foundations::{Packed, Resolve};
 use typst_library::introspection::{SplitLocator, Tag, TagElem};
 use typst_library::layout::{
-    Abs, BoxElem, Dir, Fr, Frame, HElem, InlineElem, InlineItem, Sizing, Spacing,
+    Abs, BoxElem, ClusterSpan, Dir, Fr, Frame, HElem, InlineElem, InlineItem, Sizing,
+    Spacing,
 };
 use typst_library::routines::Pair;
 use typst_library::text::{
@@ -354,8 +357,15 @@ impl<'a> Collector<'a> {
 }
 
 /// Maps byte offsets back to spans.
+///
+/// Keeps `entries` at `(usize, Span)` (16 bytes on 64-bit targets) and stores
+/// atomic smart-quote entry indices in a separate `atomic_entries` vector that
+/// remains unallocated when [`Feature::EditorMetadata`] is disabled.
 #[derive(Default)]
-pub struct SpanMapper(Vec<(usize, Span, bool)>);
+pub struct SpanMapper {
+    entries: Vec<(usize, Span)>,
+    atomic_entries: Vec<usize>,
+}
 
 impl SpanMapper {
     /// Create a new span mapper.
@@ -365,32 +375,46 @@ impl SpanMapper {
 
     /// Push a span for a segment with the given length.
     pub fn push(&mut self, len: usize, span: Span) {
-        self.0.push((len, span, false));
+        self.entries.push((len, span));
     }
 
     /// Push an atomic span segment (such as an expanded smart quote) whose
     /// shaped glyphs represent one indivisible source token.
     pub fn push_atomic(&mut self, len: usize, span: Span) {
-        self.0.push((len, span, true));
+        let entry_idx = self.entries.len();
+        self.entries.push((len, span));
+        self.atomic_entries.push(entry_idx);
+    }
+
+    fn is_entry_atomic(&self, entry_idx: usize) -> bool {
+        !self.atomic_entries.is_empty()
+            && self.atomic_entries.binary_search(&entry_idx).is_ok()
     }
 
     /// Determine the span at the given byte offset.
     ///
     /// May return a detached span.
     pub fn span_at(&self, offset: usize) -> (Span, u16) {
-        self.span_entry_at(offset).1
+        let mut cursor = 0;
+        for &(len, span) in &self.entries {
+            if (cursor..cursor + len).contains(&offset) {
+                return (span, u16::try_from(offset - cursor).unwrap_or(0));
+            }
+            cursor += len;
+        }
+        (Span::detached(), 0)
     }
 
     /// Determine `(entry_index, (span, sub_offset), is_atomic)` at the given
     /// byte offset.
     pub fn span_entry_at(&self, offset: usize) -> (usize, (Span, u16), bool) {
         let mut cursor = 0;
-        for (entry_idx, &(len, span, is_atomic)) in self.0.iter().enumerate() {
+        for (entry_idx, &(len, span)) in self.entries.iter().enumerate() {
             if (cursor..cursor + len).contains(&offset) {
                 return (
                     entry_idx,
                     (span, u16::try_from(offset - cursor).unwrap_or(0)),
-                    is_atomic,
+                    self.is_entry_atomic(entry_idx),
                 );
             }
             cursor += len;
@@ -398,22 +422,31 @@ impl SpanMapper {
         (usize::MAX, (Span::detached(), 0), false)
     }
 
-    /// Find the first non-detached `(span, sub_offset)` overlapping `range`,
-    /// if any. Used to skip leading detached BiDi embedding bytes when a
-    /// cluster absorbs them.
-    pub fn first_non_detached_in(&self, range: Range) -> Option<(Span, u16)> {
+    /// Collect all non-detached [`ClusterSpan`] pieces overlapping `range`,
+    /// with piece ranges expressed relative to `range.start`.
+    pub fn spans_in(&self, range: Range, span_offset: usize) -> EcoVec<ClusterSpan> {
+        let mut out = EcoVec::new();
         let mut cursor = 0;
-        for &(len, span, _) in &self.0 {
+        let offset_u16: u16 = span_offset.saturating_as();
+        for (entry_idx, &(len, span)) in self.entries.iter().enumerate() {
             let entry_end = cursor + len;
             if entry_end > range.start && cursor < range.end && !span.is_detached() {
-                let offset = range.start.max(cursor) - cursor;
-                return Some((span, u16::try_from(offset).unwrap_or(0)));
+                let overlap_start = range.start.max(cursor);
+                let overlap_end = range.end.min(entry_end);
+                let sub = u16::try_from(overlap_start - cursor)
+                    .unwrap_or(0)
+                    .saturating_add(offset_u16);
+                out.push(ClusterSpan {
+                    range: (overlap_start - range.start)..(overlap_end - range.start),
+                    span: (span, sub),
+                    is_atomic: self.is_entry_atomic(entry_idx),
+                });
             }
             cursor = entry_end;
             if cursor >= range.end {
                 break;
             }
         }
-        None
+        out
     }
 }

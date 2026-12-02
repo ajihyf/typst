@@ -1,9 +1,10 @@
 //! Finished documents.
 
 use std::fmt::{self, Debug, Formatter};
+use std::ops::Range;
 use std::sync::Arc;
 
-use ecow::EcoString;
+use ecow::{EcoString, EcoVec};
 use typst_syntax::Span;
 use typst_utils::{LazyHash, Numeric};
 
@@ -101,12 +102,29 @@ pub struct TextRunMetadata {
     pub clusters: Vec<ShapedCluster>,
 }
 
+/// A contiguous sub-slice of a [`ShapedCluster`]'s text originating from one
+/// source span entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClusterSpan {
+    /// Byte range within [`ShapedCluster::text`].
+    pub range: Range<usize>,
+    /// Source span and byte sub-offset of this piece's first byte.
+    pub span: (Span, u16),
+    /// Whether this piece came from an atomic source token (such as an
+    /// expanded smart quote).
+    pub is_atomic: bool,
+}
+
 /// A single unsplit shaped cluster within a [`TextRunMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShapedCluster {
-    /// Source span and byte sub-offset of the cluster's first byte in the
-    /// collected inline text.
+    /// Source span and byte sub-offset of the cluster's first non-detached byte
+    /// in the collected inline text.
     pub span: (Span, u16),
+    /// All non-detached source span pieces overlapping [`Self::text`], in
+    /// logical byte order. Covers cross-span ligatures, escaped character
+    /// sequences, and cross-style graphemes.
+    pub spans: EcoVec<ClusterSpan>,
     /// Original UTF-8 text slice covered by this cluster.
     pub text: EcoString,
     /// Horizontal anchor of the cluster's visual cell relative to the frame's
@@ -242,6 +260,19 @@ impl Frame {
     pub fn text_run_meta(&self) -> Option<&TextRunMetadata> {
         match self.editor_meta.as_deref() {
             Some(FrameEditorMeta::TextRun(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Mutable reference to non-visual shaped text run metadata, if retained.
+    pub fn text_run_meta_mut(&mut self) -> Option<&mut TextRunMetadata> {
+        match self.editor_meta.as_mut() {
+            Some(meta) if matches!(meta.as_ref(), FrameEditorMeta::TextRun(_)) => {
+                match Arc::make_mut(meta) {
+                    FrameEditorMeta::TextRun(run) => Some(run),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -550,28 +581,32 @@ impl Frame {
         offset
     }
 
+    fn translate_editor_meta(&mut self, offset: Point) {
+        if let Some(meta) = &mut self.editor_meta {
+            match Arc::make_mut(meta) {
+                FrameEditorMeta::Line(line_meta) => {
+                    if let Some(lb) = &mut line_meta.linebreak {
+                        lb.x += offset.x;
+                    }
+                }
+                FrameEditorMeta::GridCell(_) => {}
+                FrameEditorMeta::TextRun(run_meta) => {
+                    for cluster in &mut run_meta.clusters {
+                        cluster.x += offset.x;
+                        cluster.baseline += offset.y;
+                    }
+                }
+            }
+        }
+    }
+
     /// Move the baseline and contents of the frame by an offset.
     pub fn translate(&mut self, offset: Point) {
         if !offset.is_zero() {
             if let Some(baseline) = &mut self.baseline {
                 *baseline += offset.y;
             }
-            if let Some(meta) = &mut self.editor_meta {
-                match Arc::make_mut(meta) {
-                    FrameEditorMeta::Line(line_meta) => {
-                        if let Some(lb) = &mut line_meta.linebreak {
-                            lb.x += offset.x;
-                        }
-                    }
-                    FrameEditorMeta::GridCell(_) => {}
-                    FrameEditorMeta::TextRun(run_meta) => {
-                        for cluster in &mut run_meta.clusters {
-                            cluster.x += offset.x;
-                            cluster.baseline += offset.y;
-                        }
-                    }
-                }
-            }
+            self.translate_editor_meta(offset);
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;
             }
@@ -581,22 +616,7 @@ impl Frame {
     /// Move the contents of the frame without changing the baseline.
     pub fn translate_visual(&mut self, offset: Point) {
         if !offset.is_zero() {
-            if let Some(meta) = &mut self.editor_meta {
-                match Arc::make_mut(meta) {
-                    FrameEditorMeta::Line(line_meta) => {
-                        if let Some(lb) = &mut line_meta.linebreak {
-                            lb.x += offset.x;
-                        }
-                    }
-                    FrameEditorMeta::GridCell(_) => {}
-                    FrameEditorMeta::TextRun(run_meta) => {
-                        for cluster in &mut run_meta.clusters {
-                            cluster.x += offset.x;
-                            cluster.baseline += offset.y;
-                        }
-                    }
-                }
-            }
+            self.translate_editor_meta(offset);
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;
             }

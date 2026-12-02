@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use az::SaturatingAs;
 use comemo::Tracked;
-use ecow::EcoString;
+use ecow::{EcoString, EcoVec};
 use rustybuzz::{BufferFlags, Feature, ShapePlan, UnicodeBuffer};
 use ttf_parser::Tag;
 use ttf_parser::gsub::SubstitutionSubtable;
@@ -14,8 +14,8 @@ use typst_library::World;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Regex, Smart, StyleChain};
 use typst_library::layout::{
-    Abs, Angle, Dir, Em, Frame, FrameItem, GroupItem, Point, Rel, ShapedCluster, Size,
-    TextRunMetadata, Transform,
+    Abs, Angle, ClusterSpan, Dir, Em, Frame, FrameItem, GroupItem, Point, Rel,
+    ShapedCluster, Size, TextRunMetadata, Transform,
 };
 use typst_library::model::{JustificationLimits, ParElem};
 use typst_library::text::{
@@ -28,6 +28,7 @@ use typst_library::visualize::FixedStroke;
 use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
+use unicode_segmentation::GraphemeCursor;
 
 use super::{
     DrawnDecoEdge, Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey,
@@ -370,14 +371,17 @@ impl<'a> ShapedText<'a> {
     ///
     /// The `justification` defines how much extra advance width each
     /// [justifiable glyph](ShapedGlyph::is_justifiable) will get.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         &self,
         engine: &Engine,
+        full_text: &str,
         spans: &SpanMapper,
         justification_ratio: f64,
         extra_justification: Abs,
         underline_plan: Option<&LineUnderlinePlan>,
         item_idx: usize,
+        cluster_ranges: Option<&mut Vec<ClusterRangeMeta>>,
     ) -> Frame {
         let (top, bottom) = self.measure(engine);
         let size = Size::new(self.width(), top + bottom);
@@ -594,8 +598,10 @@ impl<'a> ShapedText<'a> {
             offset += width;
         }
 
+        let mut built_ranges = None;
         if engine.library.features.is_enabled(CompilerFeature::EditorMetadata)
-            && let Some(run_meta) = self.build_text_run_meta(
+            && let Some((run_meta, ranges)) = self.build_text_run_meta(
+                full_text,
                 spans,
                 top,
                 size,
@@ -606,18 +612,27 @@ impl<'a> ShapedText<'a> {
             )
         {
             frame.set_text_run_meta(run_meta);
+            built_ranges = Some(ranges);
         }
 
         frame.modify_text(self.styles);
+        if frame.text_run_meta().is_some()
+            && let Some(ranges) = built_ranges
+            && let Some(out_ranges) = cluster_ranges
+        {
+            *out_ranges = ranges;
+        }
         frame
     }
 
     /// Build unsplit shaped cluster metadata for [`CompilerFeature::EditorMetadata`]
     /// directly from `self.glyphs.all()` before `(font, y_offset, size)`
-    /// splitting or synthetic-italic wrapping.
+    /// splitting or synthetic-italic wrapping, coalescing intra-run clusters
+    /// that belong to the same UAX #29 extended grapheme cluster in `full_text`.
     #[allow(clippy::too_many_arguments)]
     fn build_text_run_meta(
         &self,
+        full_text: &str,
         spans: &SpanMapper,
         top: Abs,
         size: Abs,
@@ -625,13 +640,16 @@ impl<'a> ShapedText<'a> {
         span_offset: usize,
         justification_ratio: f64,
         extra_justification: Abs,
-    ) -> Option<TextRunMetadata> {
+    ) -> Option<(TextRunMetadata, Vec<ClusterRangeMeta>)> {
         let all = self.glyphs.all();
         if all.is_empty() {
             return None;
         }
 
-        let mut clusters = Vec::with_capacity(all.len());
+        let slice_matches_full =
+            full_text.get(self.base..self.base + self.text.len()) == Some(self.text);
+        let mut clusters: Vec<ShapedCluster> = Vec::with_capacity(all.len());
+        let mut ranges: Vec<ClusterRangeMeta> = Vec::with_capacity(all.len());
         let mut cursor_x = Abs::zero();
         let mut idx = 0;
         let is_ltr = self.dir.is_positive();
@@ -717,24 +735,35 @@ impl<'a> ShapedText<'a> {
 
             let anchor = &all[anchor_idx];
             let (ascent, descent) = measure_typographic_font(&anchor.font, anchor.size);
-            let mut span = spans.span_at(cluster_range.start);
-            if span.0.is_detached()
-                && let Some(non_detached) =
-                    spans.first_non_detached_in(cluster_range.clone())
-            {
-                span = non_detached;
-            }
-            span.1 = span.1.saturating_add(span_offset.saturating_as());
-            let text_start = cluster_range.start.saturating_sub(self.base);
-            let text_end =
-                cluster_range.end.saturating_sub(self.base).min(self.text.len());
-            let text = self
-                .text
-                .get(text_start..text_end)
-                .map_or_else(EcoString::new, EcoString::from);
-
-            clusters.push(ShapedCluster {
+            let (clean_range, text, g_range) = if slice_matches_full {
+                let clean = trim_bidi_embedding_range(full_text, cluster_range);
+                let slice = full_text
+                    .get(clean.clone())
+                    .map_or_else(EcoString::new, EcoString::from);
+                let g = grapheme_closed_range(full_text, clean.clone());
+                (clean, slice, g)
+            } else {
+                let text_start = cluster_range.start.saturating_sub(self.base);
+                let text_end =
+                    cluster_range.end.saturating_sub(self.base).min(self.text.len());
+                let slice = self
+                    .text
+                    .get(text_start..text_end)
+                    .map_or_else(EcoString::new, EcoString::from);
+                (cluster_range, slice, 0..0)
+            };
+            let pieces = spans.spans_in(clean_range.clone(), span_offset);
+            let span = pieces.first().map_or_else(
+                || {
+                    let mut fallback = spans.span_at(clean_range.start);
+                    fallback.1 = fallback.1.saturating_add(span_offset.saturating_as());
+                    fallback
+                },
+                |piece| piece.span,
+            );
+            let candidate = ShapedCluster {
                 span,
+                spans: pieces,
                 text,
                 x: cluster_start_x + anchor_x_off,
                 baseline: top + shift - anchor_y_off,
@@ -742,10 +771,31 @@ impl<'a> ShapedText<'a> {
                 ascent,
                 descent,
                 font_size: anchor.size,
-            });
+            };
+            let cand_meta =
+                ClusterRangeMeta { text_range: clean_range, grapheme_range: g_range };
+
+            if !cand_meta.grapheme_range.is_empty()
+                && let Some(existing_idx) =
+                    find_overlapping_cluster(&clusters, &ranges, &candidate, &cand_meta)
+            {
+                merge_cluster_into(
+                    &mut clusters[existing_idx],
+                    &mut ranges[existing_idx],
+                    &candidate,
+                    &cand_meta,
+                    Abs::zero(),
+                    Abs::zero(),
+                    full_text,
+                );
+            } else {
+                clusters.push(candidate);
+                ranges.push(cand_meta);
+            }
         }
 
-        (!clusters.is_empty()).then_some(TextRunMetadata { dir: self.dir, clusters })
+        (!clusters.is_empty())
+            .then_some((TextRunMetadata { dir: self.dir, clusters }, ranges))
     }
 
     /// Computes the width of a run of glyphs relative to the font size,
@@ -1029,6 +1079,197 @@ impl<'a> ShapedText<'a> {
 impl Debug for ShapedText<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         self.text.fmt(f)
+    }
+}
+
+/// Byte ranges in the paragraph's collected `full_text` tracked alongside each
+/// [`ShapedCluster`] during line commitment so intra-run and cross-run UAX #29
+/// extended grapheme clusters can be coalesced deterministically.
+#[derive(Debug, Clone)]
+pub(super) struct ClusterRangeMeta {
+    pub text_range: Range,
+    pub grapheme_range: Range,
+}
+
+fn is_bidi_embedding_char(c: char) -> bool {
+    matches!(c, '\u{202A}' | '\u{202B}' | '\u{202C}')
+}
+
+fn trim_bidi_embedding_range(full_text: &str, range: Range) -> Range {
+    let Some(slice) = full_text.get(range.clone()) else {
+        return range;
+    };
+    let mut start = range.start;
+    let mut end = range.end;
+    for ch in slice.chars() {
+        if is_bidi_embedding_char(ch) {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return range;
+    }
+    if let Some(tail) = full_text.get(start..end) {
+        for ch in tail.chars().rev() {
+            if is_bidi_embedding_char(ch) {
+                end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    if start < end { start..end } else { range }
+}
+
+fn enclosing_grapheme_range(full_text: &str, offset: usize) -> Range {
+    if full_text.is_empty() || offset >= full_text.len() {
+        return offset..offset;
+    }
+    let mut pos = offset;
+    while pos > 0 && !full_text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let mut cursor = GraphemeCursor::new(pos, full_text.len(), true);
+    let start = if cursor.is_boundary(full_text, 0).unwrap_or(false) {
+        pos
+    } else {
+        cursor.prev_boundary(full_text, 0).ok().flatten().unwrap_or(0)
+    };
+    cursor.set_cursor(start);
+    let end = cursor
+        .next_boundary(full_text, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(full_text.len());
+    start..end
+}
+
+fn grapheme_closed_range(full_text: &str, range: Range) -> Range {
+    if range.is_empty() || range.end > full_text.len() {
+        return 0..0;
+    }
+    let start = enclosing_grapheme_range(full_text, range.start).start;
+    let last_char = full_text
+        .get(range.clone())
+        .and_then(|s| s.char_indices().next_back())
+        .map_or(range.start, |(i, _)| range.start + i);
+    let end = enclosing_grapheme_range(full_text, last_char).end;
+    start..end
+}
+
+fn shares_span_position(a: &[ClusterSpan], b: &[ClusterSpan]) -> bool {
+    a.iter().any(|pa| b.iter().any(|pb| pa.span == pb.span))
+}
+
+pub(super) fn find_overlapping_cluster(
+    clusters: &[ShapedCluster],
+    ranges: &[ClusterRangeMeta],
+    candidate: &ShapedCluster,
+    cand_meta: &ClusterRangeMeta,
+) -> Option<usize> {
+    if cand_meta.grapheme_range.is_empty() {
+        return None;
+    }
+    ranges.iter().enumerate().rev().find_map(|(i, meta)| {
+        let same_text_bytes = meta.text_range.start < cand_meta.text_range.end
+            && cand_meta.text_range.start < meta.text_range.end;
+        let overlaps_grapheme = !meta.grapheme_range.is_empty()
+            && meta.grapheme_range.start < cand_meta.grapheme_range.end
+            && cand_meta.grapheme_range.start < meta.grapheme_range.end;
+        let can_merge = same_text_bytes
+            || (overlaps_grapheme
+                && !shares_span_position(&clusters[i].spans, &candidate.spans));
+        can_merge.then_some(i)
+    })
+}
+
+pub(super) fn merge_cluster_into(
+    target: &mut ShapedCluster,
+    target_meta: &mut ClusterRangeMeta,
+    src: &ShapedCluster,
+    src_meta: &ClusterRangeMeta,
+    x_delta: Abs,
+    y_delta: Abs,
+    full_text: &str,
+) {
+    let src_x = src.x + x_delta;
+    let src_baseline = src.baseline + y_delta;
+
+    if src.width > Abs::zero() {
+        if target.width > Abs::zero() {
+            let left = target.x.min(src_x);
+            let right = (target.x + target.width).max(src_x + src.width);
+            if src.width > target.width {
+                target.baseline = src_baseline;
+                target.ascent = src.ascent;
+                target.descent = src.descent;
+                target.font_size = src.font_size;
+            }
+            target.x = left;
+            target.width = right - left;
+        } else {
+            target.x = src_x;
+            target.width = src.width;
+            target.baseline = src_baseline;
+            target.ascent = src.ascent;
+            target.descent = src.descent;
+            target.font_size = src.font_size;
+        }
+    }
+
+    let new_start = target_meta.text_range.start.min(src_meta.text_range.start);
+    let new_end = target_meta.text_range.end.max(src_meta.text_range.end);
+    let target_shift = target_meta.text_range.start - new_start;
+    let src_shift = src_meta.text_range.start - new_start;
+
+    let mut merged_spans: Vec<ClusterSpan> =
+        Vec::with_capacity(target.spans.len() + src.spans.len());
+    for piece in target.spans.iter() {
+        merged_spans.push(ClusterSpan {
+            range: (piece.range.start + target_shift)..(piece.range.end + target_shift),
+            span: piece.span,
+            is_atomic: piece.is_atomic,
+        });
+    }
+    for piece in src.spans.iter() {
+        merged_spans.push(ClusterSpan {
+            range: (piece.range.start + src_shift)..(piece.range.end + src_shift),
+            span: piece.span,
+            is_atomic: piece.is_atomic,
+        });
+    }
+    merged_spans.sort_by_key(|p| (p.range.start, p.range.end));
+    merged_spans.dedup();
+
+    let mut coalesced: EcoVec<ClusterSpan> = EcoVec::with_capacity(merged_spans.len());
+    for piece in merged_spans {
+        if let Some(prev) = coalesced.make_mut().last_mut() {
+            let contiguous_same_span = !prev.is_atomic
+                && !piece.is_atomic
+                && prev.span.0 == piece.span.0
+                && prev.range.end == piece.range.start
+                && usize::from(prev.span.1) + (prev.range.end - prev.range.start)
+                    == usize::from(piece.span.1);
+            if contiguous_same_span {
+                prev.range.end = piece.range.end;
+                continue;
+            }
+        }
+        coalesced.push(piece);
+    }
+
+    target.spans = coalesced;
+    target_meta.text_range = new_start..new_end;
+    target_meta.grapheme_range =
+        target_meta.grapheme_range.start.min(src_meta.grapheme_range.start)
+            ..target_meta.grapheme_range.end.max(src_meta.grapheme_range.end);
+    target.text = full_text
+        .get(new_start..new_end)
+        .map_or_else(EcoString::new, EcoString::from);
+    if let Some(first_piece) = target.spans.first() {
+        target.span = first_piece.span;
     }
 }
 
@@ -2355,7 +2596,7 @@ mod tests {
         let chain = StyleChain::new(styles);
         let shaped = shape(&engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
         let spans = SpanMapper::new();
-        shaped.build(&engine, &spans, 0.0, Abs::zero(), None, 0)
+        shaped.build(&engine, text, &spans, 0.0, Abs::zero(), None, 0, None)
     }
 
     fn collect_text_and_shapes(
