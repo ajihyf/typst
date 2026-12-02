@@ -689,4 +689,69 @@ Hello#linebreak()#linebreak()World"#;
         let inc_lb = inc_lines[1].meta.linebreak.expect("inc trailing lb");
         assert!((inc_lb.font_size.to_pt() - 16.0).abs() < 0.05);
     }
+
+    #[test]
+    fn editor_metadata_preserves_clipped_and_transformed_empty_block_pagination_parity() {
+        fn has_text(frame: &Frame, needle: &str) -> bool {
+            for (_, item) in frame.items() {
+                match item {
+                    FrameItem::Text(text) if text.text.contains(needle) => return true,
+                    FrameItem::Group(group) if has_text(&group.frame, needle) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        for empty_wrapper in [
+            "#block(clip: true)[#linebreak()]",
+            "#scale(200%)[#linebreak()]",
+            "#rotate(15deg)[#linebreak()]",
+            "#block(clip: true)[#block[#linebreak()]]",
+        ] {
+            let source = format!(
+                r#"
+#set page(width: 200pt, height: 100pt, margin: 16pt)
+#set text(size: 12pt)
+#v(40pt)
+#block(sticky: true)[StickyHeading]
+{empty_wrapper}
+#block(height: 45pt)[Body]
+"#
+            );
+
+            let world_off = FeatureWorld::new(&source, Features::default());
+            let doc_off = compile::<PagedDocument>(&world_off)
+                .output
+                .expect("off compile succeeds");
+
+            let world_on = FeatureWorld::new(
+                &source,
+                Features::from_iter([Feature::EditorMetadata]),
+            );
+            let doc_on = compile::<PagedDocument>(&world_on)
+                .output
+                .expect("on compile succeeds");
+
+            assert_eq!(
+                doc_on.pages().len(),
+                doc_off.pages().len(),
+                "page count mismatch for {empty_wrapper}"
+            );
+            let off_heading_page = doc_off
+                .pages()
+                .iter()
+                .position(|p| has_text(&p.frame, "StickyHeading"));
+            let on_heading_page = doc_on
+                .pages()
+                .iter()
+                .position(|p| has_text(&p.frame, "StickyHeading"));
+            assert_eq!(
+                on_heading_page, off_heading_page,
+                "StickyHeading page mismatch for {empty_wrapper}"
+            );
+        }
+    }
 }

@@ -29,6 +29,11 @@ pub struct Frame {
     ///
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
+    /// Whether this frame or any descendant frame carries [`LineMetadata`].
+    ///
+    /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
+    /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
+    has_editor_meta: bool,
     /// Optional non-visual visual-line layout metadata emitted when
     /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
     line_meta: Option<Arc<LineMetadata>>,
@@ -88,6 +93,7 @@ impl Frame {
             items: Arc::new(LazyHash::new(vec![])),
             content_hint: '\0',
             kind,
+            has_editor_meta: false,
             line_meta: None,
         }
     }
@@ -125,6 +131,7 @@ impl Frame {
 
     /// Attach non-visual visual-line layout metadata to this frame.
     pub fn set_line_meta(&mut self, meta: LineMetadata) {
+        self.has_editor_meta = true;
         self.line_meta = Some(Arc::new(meta));
     }
 
@@ -150,27 +157,33 @@ impl Frame {
     }
 
     /// Whether this frame is empty of real items, ignoring soft line-frame
-    /// wrappers retained solely for [`LineMetadata`].
+    /// wrappers (and clip/transform/parent wrappers around them) retained
+    /// solely for [`LineMetadata`].
     ///
     /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
-    /// disabled, this is identical to [`Self::is_empty`].
+    /// disabled, `has_editor_meta` is always `false`, so this reduces to an
+    /// O(1) [`Self::is_empty`] check.
     pub fn is_content_empty(&self) -> bool {
-        self.is_empty() || self.is_editor_meta_only()
+        self.is_empty() || (self.has_editor_meta && self.is_editor_meta_only())
     }
 
     fn is_editor_meta_only(&self) -> bool {
         !self.items.is_empty()
             && self.items.iter().all(|(_, item)| match item {
                 FrameItem::Group(group)
-                    if group.frame.kind().is_soft()
+                    if group.label.is_none()
                         && group.frame.content_hint == '\0'
-                        && group.transform.is_identity()
-                        && group.clip.is_none()
-                        && group.label.is_none()
-                        && group.parent.is_none() =>
+                        && group.frame.has_editor_meta =>
                 {
-                    (group.frame.line_meta.is_some() && group.frame.is_empty())
-                        || group.frame.is_editor_meta_only()
+                    let is_modifier_group = group.clip.is_some()
+                        || !group.transform.is_identity()
+                        || group.parent.is_some();
+                    if is_modifier_group || group.frame.kind().is_soft() {
+                        (group.frame.line_meta.is_some() && group.frame.is_empty())
+                            || group.frame.is_editor_meta_only()
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             })
@@ -253,6 +266,9 @@ impl Frame {
 
     /// Add an item at a position in the foreground.
     pub fn push(&mut self, pos: Point, item: FrameItem) {
+        if item.has_editor_meta() {
+            self.has_editor_meta = true;
+        }
         Arc::make_mut(&mut self.items).push((pos, item));
     }
 
@@ -264,7 +280,13 @@ impl Frame {
     where
         I: IntoIterator<Item = (Point, FrameItem)>,
     {
-        Arc::make_mut(&mut self.items).extend(items);
+        let sink = Arc::make_mut(&mut self.items);
+        for (pos, item) in items {
+            if item.has_editor_meta() {
+                self.has_editor_meta = true;
+            }
+            sink.push((pos, item));
+        }
     }
 
     /// Add a frame at a position in the foreground.
@@ -284,6 +306,9 @@ impl Frame {
     /// This panics if the layer is greater than the number of layers present.
     #[track_caller]
     pub fn insert(&mut self, layer: usize, pos: Point, item: FrameItem) {
+        if item.has_editor_meta() {
+            self.has_editor_meta = true;
+        }
         Arc::make_mut(&mut self.items).insert(layer, (pos, item));
     }
 
@@ -300,7 +325,16 @@ impl Frame {
     where
         I: IntoIterator<Item = (Point, FrameItem)>,
     {
-        Arc::make_mut(&mut self.items).splice(0..0, items);
+        let mut any_meta = self.has_editor_meta;
+        Arc::make_mut(&mut self.items).splice(
+            0..0,
+            items.into_iter().inspect(|(_, item)| {
+                if item.has_editor_meta() {
+                    any_meta = true;
+                }
+            }),
+        );
+        self.has_editor_meta = any_meta;
     }
 
     /// Add a frame at a position in the background.
@@ -332,6 +366,9 @@ impl Frame {
         // Skip work if there's nothing to do.
         if frame.items.is_empty() {
             return;
+        }
+        if frame.has_editor_meta {
+            self.has_editor_meta = true;
         }
 
         // Try to just reuse the items.
@@ -382,6 +419,7 @@ impl Frame {
         } else {
             self.items = Arc::new(LazyHash::new(vec![]));
         }
+        self.has_editor_meta = false;
         self.line_meta = None;
     }
 
@@ -432,6 +470,7 @@ impl Frame {
 
     /// Hide all content in the frame, but keep metadata.
     pub fn hide(&mut self) {
+        self.has_editor_meta = false;
         self.line_meta = None;
         self.retain(|item| match item {
             FrameItem::Group(group) => {
@@ -606,6 +645,12 @@ pub enum FrameItem {
     Link(Destination, Size),
     /// An introspectable element that produced something within this frame.
     Tag(Tag),
+}
+
+impl FrameItem {
+    fn has_editor_meta(&self) -> bool {
+        matches!(self, Self::Group(group) if group.frame.has_editor_meta)
+    }
 }
 
 impl Debug for FrameItem {

@@ -46,6 +46,10 @@ pub struct Line<'a> {
     /// Index into [`Preparation::linebreaks`] if this line ended with a
     /// `LinebreakElem` while `Feature::EditorMetadata` is enabled.
     pub linebreak: Option<usize>,
+    /// Right-bearing width shrunk off a trailing CJK left-aligned punctuation
+    /// glyph at line end (used to keep [`LinebreakAnchor::x`] aligned with the
+    /// fullwidth advance where a newly typed character will begin).
+    pub trailing_punct_shrink: Abs,
 }
 
 impl Line<'_> {
@@ -58,6 +62,7 @@ impl Line<'_> {
             eaten: '\0',
             dash: None,
             linebreak: None,
+            trailing_punct_shrink: Abs::zero(),
         }
     }
 
@@ -194,7 +199,8 @@ pub fn line<'a>(
 
     // Deal with CJ characters at line boundaries.
     // Use the trimmed range for robust boundary checks.
-    adjust_cj_at_line_boundaries(p, trimmed_range, &mut items);
+    let trailing_punct_shrink =
+        adjust_cj_at_line_boundaries(p, trimmed_range, &mut items);
 
     // Deal with stretchability of glyphs at the end of the line.
     adjust_glyph_stretch_at_line_end(p, &mut items);
@@ -202,7 +208,15 @@ pub fn line<'a>(
     // Compute the line's width.
     let width = items.iter().map(Item::natural_width).sum();
 
-    Line { items, eaten, width, justify, dash, linebreak }
+    Line {
+        items,
+        eaten,
+        width,
+        justify,
+        dash,
+        linebreak,
+        trailing_punct_shrink,
+    }
 }
 
 /// Collects / reshapes all items for the line with the given `range`.
@@ -353,7 +367,7 @@ fn collect_range<'a>(
 /// punctuation marks at line start or line end.
 ///
 /// The `range` should only contain regular texts, with linebreaks trimmed.
-fn adjust_cj_at_line_boundaries(p: &Preparation, range: Range, items: &mut Items) {
+fn adjust_cj_at_line_boundaries(p: &Preparation, range: Range, items: &mut Items) -> Abs {
     let text = &p.text[range];
 
     if text.starts_with(BEGIN_PUNCT_PAT)
@@ -365,8 +379,10 @@ fn adjust_cj_at_line_boundaries(p: &Preparation, range: Range, items: &mut Items
     if text.ends_with(END_PUNCT_PAT)
         || (p.config.cjk_latin_spacing && text.ends_with(is_of_cj_script))
     {
-        adjust_cj_at_line_end(p, items);
+        return adjust_cj_at_line_end(p, items);
     }
+
+    Abs::zero()
 }
 
 /// Remove stretchability from the last glyph in the line to avoid trailing
@@ -411,9 +427,11 @@ fn adjust_cj_at_line_start(p: &Preparation, items: &mut Items) {
 }
 
 /// Add spacing around punctuation marks for CJ glyphs at the line end.
-fn adjust_cj_at_line_end(p: &Preparation, items: &mut Items) {
-    let Some(shaped) = items.trailing_text_mut() else { return };
-    let Some(glyph) = shaped.glyphs.last() else { return };
+/// Returns the right-bearing shrink applied to a trailing CJK left-aligned
+/// punctuation glyph (zero otherwise).
+fn adjust_cj_at_line_end(p: &Preparation, items: &mut Items) -> Abs {
+    let Some(shaped) = items.trailing_text_mut() else { return Abs::zero() };
+    let Some(glyph) = shaped.glyphs.last() else { return Abs::zero() };
 
     // Deal with CJK punctuation at line ends.
     let style = cjk_punct_style(shaped.lang, shaped.region);
@@ -422,8 +440,10 @@ fn adjust_cj_at_line_end(p: &Preparation, items: &mut Items) {
         // If the last glyph is a CJK punctuation, we want to
         // shrink it.
         let shrink = glyph.shrinkability().1;
+        let size = glyph.size;
         let punct = shaped.glyphs.to_mut().last_mut().unwrap();
         punct.shrink_right(shrink);
+        shrink.at(size)
     } else if p.config.cjk_latin_spacing
         && glyph.is_cj_script()
         && (glyph.x_advance - glyph.x_offset) > Em::one()
@@ -434,6 +454,9 @@ fn adjust_cj_at_line_end(p: &Preparation, items: &mut Items) {
         let glyph = shaped.glyphs.to_mut().last_mut().unwrap();
         glyph.x_advance -= shrink;
         glyph.adjustability.shrinkability.1 = Em::zero();
+        Abs::zero()
+    } else {
+        Abs::zero()
     }
 }
 
@@ -670,7 +693,7 @@ pub fn commit(
         let linebreak = line.linebreak.and_then(|i| p.linebreaks.get(i)).map(|lb| {
             let lb_x = match p.config.dir {
                 Dir::RTL => start_offset + align_shift,
-                _ => end_offset + align_shift,
+                _ => end_offset + align_shift + line.trailing_punct_shrink,
             };
             let (font_size, ascent, descent) =
                 measure_style_typographic(engine, lb.styles);
