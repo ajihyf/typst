@@ -15,7 +15,7 @@ use typst_utils::Numeric;
 use super::*;
 use crate::inline::linebreak::Trim;
 use crate::inline::shaping::{
-    Adjustability, ClusterRangeMeta, find_overlapping_cluster, measure_style_typographic,
+    Adjustability, ClusterIntervalIndex, TextRunRangeState, measure_style_typographic,
     merge_cluster_into,
 };
 use crate::modifiers::layout_and_modify;
@@ -659,7 +659,7 @@ pub fn commit(
                 if let Some(acc) = &mut line_meta_acc {
                     acc.observe_text(engine, shaped);
                 }
-                let mut cluster_ranges = Vec::new();
+                let mut cluster_state = TextRunRangeState::default();
                 let frame = shaped.build(
                     engine,
                     p.text,
@@ -668,12 +668,12 @@ pub fn commit(
                     extra_justification,
                     underline_plan.as_ref(),
                     item_idx,
-                    emit_editor_meta.then_some(&mut cluster_ranges),
+                    emit_editor_meta.then_some(&mut cluster_state),
                 );
                 push_frame(
                     &mut offset,
                     frame,
-                    CommitEntryKind::TextRun(cluster_ranges),
+                    CommitEntryKind::TextRun(cluster_state),
                     idx,
                 );
             }
@@ -757,7 +757,7 @@ pub fn commit(
 }
 
 enum CommitEntryKind {
-    TextRun(Vec<ClusterRangeMeta>),
+    TextRun(TextRunRangeState),
     Tag,
     Barrier,
 }
@@ -819,12 +819,16 @@ fn absorb_overlapping_text_run(
     cur: &mut CommitEntry,
     full_text: &str,
 ) {
-    let (Some(prev_frame), Some(cur_frame)) = (prev.frame.as_mut(), cur.frame.as_mut())
+    let (CommitEntryKind::TextRun(prev_state), CommitEntryKind::TextRun(cur_state)) =
+        (&mut prev.kind, &mut cur.kind)
     else {
         return;
     };
-    let (CommitEntryKind::TextRun(prev_ranges), CommitEntryKind::TextRun(cur_ranges)) =
-        (&mut prev.kind, &mut cur.kind)
+    if !prev_state.index.overlaps_bounds(&cur_state.index) {
+        return;
+    }
+
+    let (Some(prev_frame), Some(cur_frame)) = (prev.frame.as_mut(), cur.frame.as_mut())
     else {
         return;
     };
@@ -836,36 +840,65 @@ fn absorb_overlapping_text_run(
         return;
     };
 
-    let mut kept_clusters = Vec::with_capacity(cur_meta.clusters.len());
-    let mut kept_ranges = Vec::with_capacity(cur_ranges.len());
-    let mut absorbed_any = false;
+    let first_match = cur_meta
+        .clusters
+        .iter()
+        .zip(cur_state.ranges.iter())
+        .enumerate()
+        .find_map(|(i, (cluster, range))| {
+            prev_state
+                .index
+                .find_overlapping(&prev_meta.clusters, &prev_state.ranges, cluster, range)
+                .map(|target_idx| (i, target_idx))
+        });
+    let Some((first_idx, first_target)) = first_match else {
+        return;
+    };
 
-    for (cluster, range) in
-        cur_meta.clusters.iter().cloned().zip(cur_ranges.iter().cloned())
-    {
-        if let Some(target_idx) =
-            find_overlapping_cluster(&prev_meta.clusters, prev_ranges, &cluster, &range)
-        {
+    let old_clusters = std::mem::take(&mut cur_meta.clusters);
+    let old_ranges = std::mem::take(&mut cur_state.ranges);
+    let mut kept_clusters = Vec::with_capacity(old_clusters.len());
+    let mut kept_ranges = Vec::with_capacity(old_ranges.len());
+    let mut kept_index = ClusterIntervalIndex::default();
+
+    for (i, (cluster, range)) in old_clusters.into_iter().zip(old_ranges).enumerate() {
+        let target = if i < first_idx {
+            None
+        } else if i == first_idx {
+            Some(first_target)
+        } else {
+            prev_state.index.find_overlapping(
+                &prev_meta.clusters,
+                &prev_state.ranges,
+                &cluster,
+                &range,
+            )
+        };
+        if let Some(target_idx) = target {
+            let old_grapheme = prev_state.ranges[target_idx].grapheme_range.clone();
             merge_cluster_into(
                 &mut prev_meta.clusters[target_idx],
-                &mut prev_ranges[target_idx],
+                &mut prev_state.ranges[target_idx],
                 &cluster,
                 &range,
                 x_delta,
                 y_delta,
                 full_text,
             );
-            absorbed_any = true;
+            if prev_state.ranges[target_idx].grapheme_range != old_grapheme {
+                prev_state.index.expand(&prev_state.ranges[target_idx].grapheme_range);
+            }
         } else {
+            let kept_idx = kept_clusters.len();
+            kept_index.insert(kept_idx, &range.grapheme_range);
             kept_clusters.push(cluster);
             kept_ranges.push(range);
         }
     }
 
-    if absorbed_any {
-        cur_meta.clusters = kept_clusters;
-        *cur_ranges = kept_ranges;
-    }
+    cur_meta.clusters = kept_clusters;
+    cur_state.ranges = kept_ranges;
+    cur_state.index = kept_index;
 }
 
 #[derive(Default)]

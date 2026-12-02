@@ -358,9 +358,10 @@ impl<'a> Collector<'a> {
 
 /// Maps byte offsets back to spans.
 ///
-/// Keeps `entries` at `(usize, Span)` (16 bytes on 64-bit targets) and stores
-/// atomic smart-quote entry indices in a separate `atomic_entries` vector that
-/// remains unallocated when [`Feature::EditorMetadata`] is disabled.
+/// Stores cumulative exclusive end byte offsets in `entries: Vec<(usize, Span)>`
+/// (16 bytes per entry on 64-bit targets) for O(log m) binary-search lookups,
+/// and keeps atomic smart-quote entry indices in a separate `atomic_entries`
+/// vector that remains unallocated when [`Feature::EditorMetadata`] is disabled.
 #[derive(Default)]
 pub struct SpanMapper {
     entries: Vec<(usize, Span)>,
@@ -375,15 +376,21 @@ impl SpanMapper {
 
     /// Push a span for a segment with the given length.
     pub fn push(&mut self, len: usize, span: Span) {
-        self.entries.push((len, span));
+        let end = self.entries.last().map_or(0, |&(prev_end, _)| prev_end) + len;
+        self.entries.push((end, span));
     }
 
     /// Push an atomic span segment (such as an expanded smart quote) whose
     /// shaped glyphs represent one indivisible source token.
     pub fn push_atomic(&mut self, len: usize, span: Span) {
         let entry_idx = self.entries.len();
-        self.entries.push((len, span));
+        self.push(len, span);
         self.atomic_entries.push(entry_idx);
+    }
+
+    /// Whether any atomic span segments have been recorded.
+    pub fn has_atomic_entries(&self) -> bool {
+        !self.atomic_entries.is_empty()
     }
 
     fn is_entry_atomic(&self, entry_idx: usize) -> bool {
@@ -391,16 +398,18 @@ impl SpanMapper {
             && self.atomic_entries.binary_search(&entry_idx).is_ok()
     }
 
+    fn entry_start(&self, entry_idx: usize) -> usize {
+        entry_idx.checked_sub(1).map_or(0, |prev| self.entries[prev].0)
+    }
+
     /// Determine the span at the given byte offset.
     ///
     /// May return a detached span.
     pub fn span_at(&self, offset: usize) -> (Span, u16) {
-        let mut cursor = 0;
-        for &(len, span) in &self.entries {
-            if (cursor..cursor + len).contains(&offset) {
-                return (span, u16::try_from(offset - cursor).unwrap_or(0));
-            }
-            cursor += len;
+        let idx = self.entries.partition_point(|&(end, _)| end <= offset);
+        if let Some(&(_, span)) = self.entries.get(idx) {
+            let start = self.entry_start(idx);
+            return (span, u16::try_from(offset - start).unwrap_or(0));
         }
         (Span::detached(), 0)
     }
@@ -408,16 +417,14 @@ impl SpanMapper {
     /// Determine `(entry_index, (span, sub_offset), is_atomic)` at the given
     /// byte offset.
     pub fn span_entry_at(&self, offset: usize) -> (usize, (Span, u16), bool) {
-        let mut cursor = 0;
-        for (entry_idx, &(len, span)) in self.entries.iter().enumerate() {
-            if (cursor..cursor + len).contains(&offset) {
-                return (
-                    entry_idx,
-                    (span, u16::try_from(offset - cursor).unwrap_or(0)),
-                    self.is_entry_atomic(entry_idx),
-                );
-            }
-            cursor += len;
+        let idx = self.entries.partition_point(|&(end, _)| end <= offset);
+        if let Some(&(_, span)) = self.entries.get(idx) {
+            let start = self.entry_start(idx);
+            return (
+                idx,
+                (span, u16::try_from(offset - start).unwrap_or(0)),
+                self.is_entry_atomic(idx),
+            );
         }
         (usize::MAX, (Span::detached(), 0), false)
     }
@@ -426,26 +433,29 @@ impl SpanMapper {
     /// with piece ranges expressed relative to `range.start`.
     pub fn spans_in(&self, range: Range, span_offset: usize) -> EcoVec<ClusterSpan> {
         let mut out = EcoVec::new();
-        let mut cursor = 0;
+        if range.is_empty() {
+            return out;
+        }
         let offset_u16: u16 = span_offset.saturating_as();
-        for (entry_idx, &(len, span)) in self.entries.iter().enumerate() {
-            let entry_end = cursor + len;
-            if entry_end > range.start && cursor < range.end && !span.is_detached() {
-                let overlap_start = range.start.max(cursor);
+        let mut idx = self.entries.partition_point(|&(end, _)| end <= range.start);
+        while let Some(&(entry_end, span)) = self.entries.get(idx) {
+            let entry_start = self.entry_start(idx);
+            if entry_start >= range.end {
+                break;
+            }
+            if entry_end > entry_start && !span.is_detached() {
+                let overlap_start = range.start.max(entry_start);
                 let overlap_end = range.end.min(entry_end);
-                let sub = u16::try_from(overlap_start - cursor)
+                let sub = u16::try_from(overlap_start - entry_start)
                     .unwrap_or(0)
                     .saturating_add(offset_u16);
                 out.push(ClusterSpan {
                     range: (overlap_start - range.start)..(overlap_end - range.start),
                     span: (span, sub),
-                    is_atomic: self.is_entry_atomic(entry_idx),
+                    is_atomic: self.is_entry_atomic(idx),
                 });
             }
-            cursor = entry_end;
-            if cursor >= range.end {
-                break;
-            }
+            idx += 1;
         }
         out
     }

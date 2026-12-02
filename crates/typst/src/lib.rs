@@ -1394,4 +1394,79 @@ office"#;
             "expected 2 isolated #m clusters + 1 post-h(20pt) cluster: {bare_acutes:#?}"
         );
     }
+
+    #[test]
+    fn editor_metadata_broken_soft_hyphen_keeps_single_span_and_custom_ligating_quotes_coalesce()
+     {
+        let src = r#"#set page(width: 240pt, height: 240pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 12pt)
+#block(width: 42pt)[Hello\u{00AD}#emph[W]orld]
+#block[#set smartquote(quotes: (double: ("fi", "fi"))); f"]
+#block[#set smartquote(quotes: (double: ("ia", "ia"))); f"]
+"#;
+        let world =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut all_runs = Vec::new();
+        collect_text_run_metas(&doc.pages()[0].frame, Point::zero(), &mut all_runs);
+        let clusters: Vec<&ShapedCluster> =
+            all_runs.iter().flat_map(|(_, m)| m.clusters.iter()).collect();
+
+        // Synthetic soft-hyphen cluster at line break must carry only the single
+        // span at the break point (`#emph[W]`), never spanning into `orld`.
+        let shy_cluster =
+            clusters.iter().find(|c| c.text == "\u{00AD}").unwrap_or_else(|| {
+                panic!("missing broken soft-hyphen cluster: {clusters:#?}")
+            });
+        assert_eq!(
+            shy_cluster.spans.len(),
+            1,
+            "broken soft hyphen must map to a single span piece: {shy_cluster:#?}"
+        );
+        assert_eq!(shy_cluster.spans[0].range, 0.."\u{00AD}".len());
+        assert!(!shy_cluster.spans[0].is_atomic);
+
+        // Custom smart quote `("fi", "fi")` ligated with preceding `f` -> one "ffi"
+        // cluster with `[0..1 non-atomic, 1..3 atomic]`.
+        let ffi_quote = clusters
+            .iter()
+            .find(|c| c.text == "ffi")
+            .unwrap_or_else(|| panic!("missing ffi quote cluster: {clusters:#?}"));
+        assert_eq!(ffi_quote.spans.len(), 2, "{ffi_quote:#?}");
+        assert_eq!(ffi_quote.spans[0].range, 0..1);
+        assert!(!ffi_quote.spans[0].is_atomic);
+        assert_eq!(ffi_quote.spans[1].range, 1..3);
+        assert!(ffi_quote.spans[1].is_atomic);
+
+        // Custom smart quote `("ia", "ia")` where `f` ligates with `i` and `a`
+        // follows in the same atomic quote entry -> coalesced into one "fia"
+        // cluster with `[0..1 non-atomic, 1..3 atomic]`.
+        let fia_quote = clusters
+            .iter()
+            .find(|c| c.text == "fia")
+            .unwrap_or_else(|| panic!("missing fia quote cluster: {clusters:#?}"));
+        assert_eq!(fia_quote.spans.len(), 2, "{fia_quote:#?}");
+        assert_eq!(fia_quote.spans[0].range, 0..1);
+        assert!(!fia_quote.spans[0].is_atomic);
+        assert_eq!(fia_quote.spans[1].range, 1..3);
+        assert!(fia_quote.spans[1].is_atomic);
+    }
+
+    #[test]
+    fn editor_metadata_scales_subquadratically_on_long_unbreakable_runs() {
+        let long_run = "a".repeat(24_001);
+        let src = format!(
+            "#set page(width: 240pt, height: 240pt, margin: 20pt)\n#set text(font: \"Libertinus Serif\", size: 12pt)\n{long_run}\n"
+        );
+        let world =
+            FeatureWorld::new(&src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut all_runs = Vec::new();
+        for page in doc.pages() {
+            collect_text_run_metas(&page.frame, Point::zero(), &mut all_runs);
+        }
+        let cluster_count: usize =
+            all_runs.iter().map(|(_, meta)| meta.clusters.len()).sum();
+        assert_eq!(cluster_count, 24_001);
+    }
 }

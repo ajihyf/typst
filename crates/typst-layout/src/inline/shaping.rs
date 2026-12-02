@@ -1,12 +1,14 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
-use std::ops::Deref;
+use std::ops::{Bound, Deref};
 use std::sync::Arc;
 
 use az::SaturatingAs;
 use comemo::Tracked;
-use ecow::{EcoString, EcoVec};
+use ecow::{EcoString, EcoVec, eco_vec};
 use rustybuzz::{BufferFlags, Feature, ShapePlan, UnicodeBuffer};
+use smallvec::{SmallVec, smallvec};
 use ttf_parser::Tag;
 use ttf_parser::gsub::SubstitutionSubtable;
 use typst_library::Feature as CompilerFeature;
@@ -381,7 +383,7 @@ impl<'a> ShapedText<'a> {
         extra_justification: Abs,
         underline_plan: Option<&LineUnderlinePlan>,
         item_idx: usize,
-        cluster_ranges: Option<&mut Vec<ClusterRangeMeta>>,
+        cluster_state: Option<&mut TextRunRangeState>,
     ) -> Frame {
         let (top, bottom) = self.measure(engine);
         let size = Size::new(self.width(), top + bottom);
@@ -598,9 +600,9 @@ impl<'a> ShapedText<'a> {
             offset += width;
         }
 
-        let mut built_ranges = None;
+        let mut built_state = None;
         if engine.library.features.is_enabled(CompilerFeature::EditorMetadata)
-            && let Some((run_meta, ranges)) = self.build_text_run_meta(
+            && let Some((run_meta, state)) = self.build_text_run_meta(
                 full_text,
                 spans,
                 top,
@@ -612,15 +614,15 @@ impl<'a> ShapedText<'a> {
             )
         {
             frame.set_text_run_meta(run_meta);
-            built_ranges = Some(ranges);
+            built_state = Some(state);
         }
 
         frame.modify_text(self.styles);
         if frame.text_run_meta().is_some()
-            && let Some(ranges) = built_ranges
-            && let Some(out_ranges) = cluster_ranges
+            && let Some(state) = built_state
+            && let Some(out_state) = cluster_state
         {
-            *out_ranges = ranges;
+            *out_state = state;
         }
         frame
     }
@@ -640,24 +642,29 @@ impl<'a> ShapedText<'a> {
         span_offset: usize,
         justification_ratio: f64,
         extra_justification: Abs,
-    ) -> Option<(TextRunMetadata, Vec<ClusterRangeMeta>)> {
+    ) -> Option<(TextRunMetadata, TextRunRangeState)> {
         let all = self.glyphs.all();
         if all.is_empty() {
             return None;
         }
 
-        let slice_matches_full =
-            full_text.get(self.base..self.base + self.text.len()) == Some(self.text);
+        // Synthetic hyphens (`ShapedText::hyphen`) borrow static `SHY_STR` /
+        // `HYPHEN_STR` literals rather than slicing `full_text`; check pointer
+        // identity so even `full_text` containing `\u{AD}` or `-` at `self.base`
+        // never mistakes a synthetic hyphen for a real slice of `full_text`.
+        let is_source_slice = full_text
+            .get(self.base..self.base + self.text.len())
+            .is_some_and(|s| std::ptr::eq(s.as_ptr(), self.text.as_ptr()));
+        let has_atomic = is_source_slice && spans.has_atomic_entries();
         let mut clusters: Vec<ShapedCluster> = Vec::with_capacity(all.len());
         let mut ranges: Vec<ClusterRangeMeta> = Vec::with_capacity(all.len());
+        let mut index = ClusterIntervalIndex::default();
         let mut cursor_x = Abs::zero();
         let mut idx = 0;
         let is_ltr = self.dir.is_positive();
 
         while idx < all.len() {
             let first = &all[idx];
-            let (first_entry_idx, _, first_is_atomic) =
-                spans.span_entry_at(first.range.start);
             let mut cluster_range = first.range.clone();
             let mut prev_glyph_range = first.range.clone();
             let cluster_start_x = cursor_x;
@@ -677,10 +684,29 @@ impl<'a> ShapedText<'a> {
                 let shaped = &all[idx];
                 if has_anchor {
                     let same_hb_cluster = shaped.range == prev_glyph_range;
-                    let same_atomic = if first_is_atomic {
-                        let (entry_idx, _, is_atomic) =
-                            spans.span_entry_at(shaped.range.start);
-                        is_atomic && entry_idx == first_entry_idx
+                    let same_atomic = if has_atomic
+                        && !prev_glyph_range.is_empty()
+                        && !shaped.range.is_empty()
+                    {
+                        let prev_probe = if is_ltr {
+                            prev_glyph_range.end.saturating_sub(1)
+                        } else {
+                            prev_glyph_range.start
+                        };
+                        let cur_probe = if is_ltr {
+                            shaped.range.start
+                        } else {
+                            shaped.range.end.saturating_sub(1)
+                        };
+                        let (prev_entry_idx, _, prev_is_atomic) =
+                            spans.span_entry_at(prev_probe);
+                        if prev_is_atomic {
+                            let (cur_entry_idx, _, cur_is_atomic) =
+                                spans.span_entry_at(cur_probe);
+                            cur_is_atomic && cur_entry_idx == prev_entry_idx
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -735,14 +761,28 @@ impl<'a> ShapedText<'a> {
 
             let anchor = &all[anchor_idx];
             let (ascent, descent) = measure_typographic_font(&anchor.font, anchor.size);
-            let (clean_range, text, g_range) = if slice_matches_full {
+            let (clean_range, text, g_range, pieces, span) = if is_source_slice {
                 let clean = trim_bidi_embedding_range(full_text, cluster_range);
                 let slice = full_text
                     .get(clean.clone())
                     .map_or_else(EcoString::new, EcoString::from);
                 let g = grapheme_closed_range(full_text, clean.clone());
-                (clean, slice, g)
+                let pieces = spans.spans_in(clean.clone(), span_offset);
+                let span = pieces.first().map_or_else(
+                    || {
+                        let mut fallback = spans.span_at(clean.start);
+                        fallback.1 =
+                            fallback.1.saturating_add(span_offset.saturating_as());
+                        fallback
+                    },
+                    |piece| piece.span,
+                );
+                (clean, slice, g, pieces, span)
             } else {
+                // Synthetic hyphens borrow static `SHY_STR` / `HYPHEN_STR` with
+                // `cluster_range = pos..pos + text.len()`; match `ShapedText::build`'s
+                // single `spans.span_at(pos)` lookup so a 2-byte `\u{AD}` never
+                // spans across two real source spans starting at `pos`.
                 let text_start = cluster_range.start.saturating_sub(self.base);
                 let text_end =
                     cluster_range.end.saturating_sub(self.base).min(self.text.len());
@@ -750,17 +790,19 @@ impl<'a> ShapedText<'a> {
                     .text
                     .get(text_start..text_end)
                     .map_or_else(EcoString::new, EcoString::from);
-                (cluster_range, slice, 0..0)
+                let mut single_span = spans.span_at(cluster_range.start);
+                single_span.1 = single_span.1.saturating_add(span_offset.saturating_as());
+                let pieces = if single_span.0.is_detached() {
+                    EcoVec::new()
+                } else {
+                    eco_vec![ClusterSpan {
+                        range: 0..slice.len(),
+                        span: single_span,
+                        is_atomic: false,
+                    }]
+                };
+                (cluster_range, slice, 0..0, pieces, single_span)
             };
-            let pieces = spans.spans_in(clean_range.clone(), span_offset);
-            let span = pieces.first().map_or_else(
-                || {
-                    let mut fallback = spans.span_at(clean_range.start);
-                    fallback.1 = fallback.1.saturating_add(span_offset.saturating_as());
-                    fallback
-                },
-                |piece| piece.span,
-            );
             let candidate = ShapedCluster {
                 span,
                 spans: pieces,
@@ -777,8 +819,9 @@ impl<'a> ShapedText<'a> {
 
             if !cand_meta.grapheme_range.is_empty()
                 && let Some(existing_idx) =
-                    find_overlapping_cluster(&clusters, &ranges, &candidate, &cand_meta)
+                    index.find_overlapping(&clusters, &ranges, &candidate, &cand_meta)
             {
+                let old_grapheme = ranges[existing_idx].grapheme_range.clone();
                 merge_cluster_into(
                     &mut clusters[existing_idx],
                     &mut ranges[existing_idx],
@@ -788,14 +831,21 @@ impl<'a> ShapedText<'a> {
                     Abs::zero(),
                     full_text,
                 );
+                if ranges[existing_idx].grapheme_range != old_grapheme {
+                    index.expand(&ranges[existing_idx].grapheme_range);
+                }
             } else {
+                let new_idx = clusters.len();
+                index.insert(new_idx, &cand_meta.grapheme_range);
                 clusters.push(candidate);
                 ranges.push(cand_meta);
             }
         }
 
-        (!clusters.is_empty())
-            .then_some((TextRunMetadata { dir: self.dir, clusters }, ranges))
+        (!clusters.is_empty()).then_some((
+            TextRunMetadata { dir: self.dir, clusters },
+            TextRunRangeState { ranges, index },
+        ))
     }
 
     /// Computes the width of a run of glyphs relative to the font size,
@@ -1091,6 +1141,173 @@ pub(super) struct ClusterRangeMeta {
     pub grapheme_range: Range,
 }
 
+/// Disjoint connected-component interval index over
+/// [`ClusterRangeMeta::grapheme_range`] for O(log n) intra-run and cross-run
+/// cluster overlap queries.
+///
+/// Invariant: every bucket `(start, (end, indices))` satisfies `start < end`,
+/// all buckets are strictly pairwise disjoint (`b1.end <= b2.start`), and every
+/// indexed cluster belongs to the unique bucket covering its `grapheme_range`.
+#[derive(Debug, Default)]
+pub(super) struct ClusterIntervalIndex {
+    min_start: usize,
+    max_end: usize,
+    buckets: BTreeMap<usize, (usize, SmallVec<[usize; 2]>)>,
+}
+
+/// Range metadata and interval index tracked per committed `Item::Text` frame
+/// while `Feature::EditorMetadata` is enabled.
+#[derive(Debug, Default)]
+pub(super) struct TextRunRangeState {
+    pub ranges: Vec<ClusterRangeMeta>,
+    pub index: ClusterIntervalIndex,
+}
+
+impl ClusterIntervalIndex {
+    pub(super) fn overlaps_bounds(&self, other: &Self) -> bool {
+        !self.buckets.is_empty()
+            && !other.buckets.is_empty()
+            && self.min_start < other.max_end
+            && other.min_start < self.max_end
+    }
+
+    fn overlaps_range(&self, range: &Range) -> bool {
+        !self.buckets.is_empty()
+            && !range.is_empty()
+            && self.min_start < range.end
+            && range.start < self.max_end
+    }
+
+    pub(super) fn insert(&mut self, cluster_idx: usize, grapheme_range: &Range) {
+        if grapheme_range.is_empty() {
+            return;
+        }
+        if self.buckets.is_empty() {
+            self.min_start = grapheme_range.start;
+            self.max_end = grapheme_range.end;
+            self.buckets.insert(
+                grapheme_range.start,
+                (grapheme_range.end, smallvec![cluster_idx]),
+            );
+            return;
+        }
+        if grapheme_range.start >= self.max_end {
+            self.max_end = grapheme_range.end;
+            self.buckets.insert(
+                grapheme_range.start,
+                (grapheme_range.end, smallvec![cluster_idx]),
+            );
+            return;
+        }
+        if grapheme_range.end <= self.min_start {
+            self.min_start = grapheme_range.start;
+            self.buckets.insert(
+                grapheme_range.start,
+                (grapheme_range.end, smallvec![cluster_idx]),
+            );
+            return;
+        }
+
+        self.merge_overlapping_buckets(grapheme_range, Some(cluster_idx));
+    }
+
+    pub(super) fn expand(&mut self, grapheme_range: &Range) {
+        if grapheme_range.is_empty() || self.buckets.is_empty() {
+            return;
+        }
+        self.merge_overlapping_buckets(grapheme_range, None);
+    }
+
+    fn merge_overlapping_buckets(
+        &mut self,
+        grapheme_range: &Range,
+        new_cluster_idx: Option<usize>,
+    ) {
+        let mut overlapping_keys: SmallVec<[usize; 4]> = SmallVec::new();
+        if let Some((&prev_start, &(prev_end, _))) =
+            self.buckets.range(..=grapheme_range.start).next_back()
+            && prev_end > grapheme_range.start
+        {
+            overlapping_keys.push(prev_start);
+        }
+        for (&key, _) in self.buckets.range((
+            Bound::Excluded(grapheme_range.start),
+            Bound::Excluded(grapheme_range.end),
+        )) {
+            overlapping_keys.push(key);
+        }
+
+        if new_cluster_idx.is_none()
+            && overlapping_keys.len() == 1
+            && let Some(&(b_end, _)) = self.buckets.get(&overlapping_keys[0])
+            && overlapping_keys[0] <= grapheme_range.start
+            && b_end >= grapheme_range.end
+        {
+            return;
+        }
+
+        let mut merged_start = grapheme_range.start;
+        let mut merged_end = grapheme_range.end;
+        let mut merged_indices: SmallVec<[usize; 2]> = SmallVec::new();
+        for key in overlapping_keys {
+            if let Some((b_end, b_indices)) = self.buckets.remove(&key) {
+                merged_start = merged_start.min(key);
+                merged_end = merged_end.max(b_end);
+                merged_indices.extend(b_indices);
+            }
+        }
+        if let Some(cluster_idx) = new_cluster_idx {
+            merged_indices.push(cluster_idx);
+        }
+        self.min_start = self.min_start.min(merged_start);
+        self.max_end = self.max_end.max(merged_end);
+        self.buckets.insert(merged_start, (merged_end, merged_indices));
+    }
+
+    pub(super) fn find_overlapping(
+        &self,
+        clusters: &[ShapedCluster],
+        ranges: &[ClusterRangeMeta],
+        candidate: &ShapedCluster,
+        cand_meta: &ClusterRangeMeta,
+    ) -> Option<usize> {
+        if !self.overlaps_range(&cand_meta.grapheme_range) {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        let mut check_bucket = |indices: &[usize]| {
+            for &i in indices {
+                let meta = &ranges[i];
+                let same_text_bytes = meta.text_range.start < cand_meta.text_range.end
+                    && cand_meta.text_range.start < meta.text_range.end;
+                let overlaps_grapheme = !meta.grapheme_range.is_empty()
+                    && meta.grapheme_range.start < cand_meta.grapheme_range.end
+                    && cand_meta.grapheme_range.start < meta.grapheme_range.end;
+                let can_merge = same_text_bytes
+                    || (overlaps_grapheme
+                        && !shares_span_position(&clusters[i].spans, &candidate.spans));
+                if can_merge {
+                    best = Some(best.map_or(i, |prev| prev.max(i)));
+                }
+            }
+        };
+
+        if let Some((_, (prev_end, indices))) =
+            self.buckets.range(..=cand_meta.grapheme_range.start).next_back()
+            && *prev_end > cand_meta.grapheme_range.start
+        {
+            check_bucket(indices);
+        }
+        for (_, (_, indices)) in self.buckets.range((
+            Bound::Excluded(cand_meta.grapheme_range.start),
+            Bound::Excluded(cand_meta.grapheme_range.end),
+        )) {
+            check_bucket(indices);
+        }
+        best
+    }
+}
+
 fn is_bidi_embedding_char(c: char) -> bool {
     matches!(c, '\u{202A}' | '\u{202B}' | '\u{202C}')
 }
@@ -1161,28 +1378,6 @@ fn grapheme_closed_range(full_text: &str, range: Range) -> Range {
 
 fn shares_span_position(a: &[ClusterSpan], b: &[ClusterSpan]) -> bool {
     a.iter().any(|pa| b.iter().any(|pb| pa.span == pb.span))
-}
-
-pub(super) fn find_overlapping_cluster(
-    clusters: &[ShapedCluster],
-    ranges: &[ClusterRangeMeta],
-    candidate: &ShapedCluster,
-    cand_meta: &ClusterRangeMeta,
-) -> Option<usize> {
-    if cand_meta.grapheme_range.is_empty() {
-        return None;
-    }
-    ranges.iter().enumerate().rev().find_map(|(i, meta)| {
-        let same_text_bytes = meta.text_range.start < cand_meta.text_range.end
-            && cand_meta.text_range.start < meta.text_range.end;
-        let overlaps_grapheme = !meta.grapheme_range.is_empty()
-            && meta.grapheme_range.start < cand_meta.grapheme_range.end
-            && cand_meta.grapheme_range.start < meta.grapheme_range.end;
-        let can_merge = same_text_bytes
-            || (overlaps_grapheme
-                && !shares_span_position(&clusters[i].spans, &candidate.spans));
-        can_merge.then_some(i)
-    })
 }
 
 pub(super) fn merge_cluster_into(
