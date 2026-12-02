@@ -781,6 +781,7 @@ Hello office#linebreak()#linebreak()World"#;
             ascent: Abs::pt(10.0),
             descent: Abs::pt(2.0),
             font_size: Abs::pt(12.0),
+            dir: Dir::LTR,
             has_visible_content: false,
             linebreak: None,
         });
@@ -1563,5 +1564,31 @@ office"#;
             (12_000..24_000).contains(&ri_clusters),
             "expected intra-line RI pairs to coalesce: {ri_clusters}"
         );
+    }
+
+    #[test]
+    fn editor_metadata_emits_line_direction_for_ltr_rtl_and_blank_lines() {
+        let src = r#"#set page(width: 240pt, height: 240pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 12pt)
+#block[LTR line with #text(dir: rtl)[abc]]
+#block[#set text(dir: rtl); RTL line#linebreak()#linebreak()]
+#block[#set text(lang: "ar"); ffi]
+"#;
+        let world =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut lines = Vec::new();
+        collect_line_metas(&doc.pages()[0].frame, Point::zero(), &mut lines);
+        // 0: LTR paragraph
+        // 1: RTL paragraph visible line
+        // 2: RTL paragraph trailing blank line
+        // 3: lang: "ar" paragraph (auto dir resolves to RTL)
+        assert_eq!(lines.len(), 4, "unexpected lines: {lines:#?}");
+        assert_eq!(lines[0].meta.dir, Dir::LTR);
+        assert_eq!(lines[1].meta.dir, Dir::RTL);
+        assert!(lines[1].meta.has_visible_content);
+        assert_eq!(lines[2].meta.dir, Dir::RTL);
+        assert!(!lines[2].meta.has_visible_content);
+        assert_eq!(lines[3].meta.dir, Dir::RTL);
     }
 }

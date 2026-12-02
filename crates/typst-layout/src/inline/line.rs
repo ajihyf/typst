@@ -775,7 +775,9 @@ pub fn commit(
                 measure_style_typographic(engine, lb.styles);
             LinebreakAnchor { span: lb.span, x: lb_x, font_size, ascent, descent }
         });
-        if let Some(meta) = acc.finish(top, bottom, p.config.font_size, linebreak) {
+        if let Some(meta) =
+            acc.finish(top, bottom, p.config.font_size, p.config.dir, linebreak)
+        {
             output.set_line_meta(meta);
         }
     }
@@ -991,6 +993,7 @@ impl LineMetaAccum {
         layout_top: Abs,
         layout_bottom: Abs,
         fallback_font_size: Abs,
+        dir: Dir,
         linebreak: Option<LinebreakAnchor>,
     ) -> Option<LineMetadata> {
         if !self.has_visible_content && linebreak.is_none() {
@@ -1013,6 +1016,7 @@ impl LineMetaAccum {
             ascent,
             descent,
             font_size,
+            dir,
             has_visible_content: self.has_visible_content,
             linebreak,
         })

@@ -151,6 +151,8 @@ pub struct LineMetadata {
     pub descent: Abs,
     /// Dominant font size of the line's text.
     pub font_size: Abs,
+    /// Base paragraph direction of the visual line (`Dir::LTR` or `Dir::RTL`).
+    pub dir: Dir,
     /// Whether the line contains any visible non-empty content (glyphs,
     /// shapes, images, or non-empty inline frames).
     pub has_visible_content: bool,
