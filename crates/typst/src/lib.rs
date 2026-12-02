@@ -1398,11 +1398,15 @@ office"#;
     #[test]
     fn editor_metadata_broken_soft_hyphen_keeps_single_span_and_custom_ligating_quotes_coalesce()
      {
-        let src = r#"#set page(width: 240pt, height: 240pt, margin: 20pt)
+        let src = r#"#set page(width: 240pt, height: 320pt, margin: 20pt)
 #set text(font: "Libertinus Serif", size: 12pt)
 #block(width: 42pt)[Hello\u{00AD}#emph[W]orld]
+#block(width: 25pt)[#set text(lang: "pl"); foo-bar foo-bar]
+#block(width: 55pt)[#set text(lang: "en", hyphenate: true); supercalifragilistic]
 #block[#set smartquote(quotes: (double: ("fi", "fi"))); f"]
 #block[#set smartquote(quotes: (double: ("ia", "ia"))); f"]
+#block[#set smartquote(quotes: (double: ("aא", "aא"))); x"y]
+#block[#set smartquote(quotes: (double: ("aאa", "aאa"))); x"y]
 "#;
         let world =
             FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
@@ -1412,19 +1416,44 @@ office"#;
         let clusters: Vec<&ShapedCluster> =
             all_runs.iter().flat_map(|(_, m)| m.clusters.iter()).collect();
 
-        // Synthetic soft-hyphen cluster at line break must carry only the single
-        // span at the break point (`#emph[W]`), never spanning into `orld`.
-        let shy_cluster =
-            clusters.iter().find(|c| c.text == "\u{00AD}").unwrap_or_else(|| {
-                panic!("missing broken soft-hyphen cluster: {clusters:#?}")
+        // Explicit soft-hyphen cluster at line break must map to the actual
+        // `\u{00AD}` escape span in `Hello\u{00AD}`, NOT `#emph[W]` on the next line.
+        let w_cluster = clusters
+            .iter()
+            .find(|c| c.text == "W")
+            .unwrap_or_else(|| panic!("missing W cluster: {clusters:#?}"));
+        let shy_clusters: Vec<&&ShapedCluster> =
+            clusters.iter().filter(|c| c.text == "\u{00AD}").collect();
+        let explicit_shy = shy_clusters
+            .iter()
+            .find(|c| !c.span.0.is_detached())
+            .unwrap_or_else(|| {
+                panic!("missing explicit broken soft-hyphen cluster: {shy_clusters:#?}")
             });
-        assert_eq!(
-            shy_cluster.spans.len(),
-            1,
-            "broken soft hyphen must map to a single span piece: {shy_cluster:#?}"
+        assert_eq!(explicit_shy.spans.len(), 1, "{explicit_shy:#?}");
+        assert_ne!(
+            explicit_shy.spans[0].span.0, w_cluster.span.0,
+            "explicit soft hyphen must not steal #emph[W]'s span: shy={explicit_shy:#?}, w={w_cluster:#?}"
         );
-        assert_eq!(shy_cluster.spans[0].range, 0.."\u{00AD}".len());
-        assert!(!shy_cluster.spans[0].is_atomic);
+
+        // Automatic discretionary hyphenation (`supercalifragilistic`) must emit
+        // detached span + empty `spans` so it never steals real char offsets.
+        let auto_shy = shy_clusters
+            .iter()
+            .find(|c| c.span.0.is_detached())
+            .unwrap_or_else(|| {
+                panic!("missing detached auto-hyphenation cluster: {shy_clusters:#?}")
+            });
+        assert!(auto_shy.spans.is_empty(), "{auto_shy:#?}");
+
+        // Polish repeated line-start hard hyphen must emit detached span + empty `spans`.
+        let repeated_hard = clusters
+            .iter()
+            .find(|c| c.text == "-" && c.span.0.is_detached())
+            .unwrap_or_else(|| {
+                panic!("missing detached Polish repeated hard hyphen: {clusters:#?}")
+            });
+        assert!(repeated_hard.spans.is_empty(), "{repeated_hard:#?}");
 
         // Custom smart quote `("fi", "fi")` ligated with preceding `f` -> one "ffi"
         // cluster with `[0..1 non-atomic, 1..3 atomic]`.
@@ -1450,10 +1479,25 @@ office"#;
         assert!(!fia_quote.spans[0].is_atomic);
         assert_eq!(fia_quote.spans[1].range, 1..3);
         assert!(fia_quote.spans[1].is_atomic);
+
+        // Cross-BiDi-run custom smart quotes (`("aא", "aא")` and `("aאa", "aאa")`)
+        // must coalesce across LTR/RTL runs into one atomic cluster each.
+        for needle in ["aא", "aאa"] {
+            let matches: Vec<&&ShapedCluster> =
+                clusters.iter().filter(|c| c.text == needle).collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected 1 coalesced BiDi quote cluster {needle:?}: {matches:#?}"
+            );
+            assert_eq!(matches[0].spans.len(), 1, "{:#?}", matches[0]);
+            assert_eq!(matches[0].spans[0].range, 0..needle.len());
+            assert!(matches[0].spans[0].is_atomic);
+        }
     }
 
     #[test]
-    fn editor_metadata_scales_subquadratically_on_long_unbreakable_runs() {
+    fn editor_metadata_scales_subquadratically_on_long_unbreakable_and_ri_runs() {
         let long_run = "a".repeat(24_001);
         let src = format!(
             "#set page(width: 240pt, height: 240pt, margin: 20pt)\n#set text(font: \"Libertinus Serif\", size: 12pt)\n{long_run}\n"
@@ -1468,5 +1512,33 @@ office"#;
         let cluster_count: usize =
             all_runs.iter().map(|(_, meta)| meta.clusters.len()).sum();
         assert_eq!(cluster_count, 24_001);
+
+        // Regional-indicator runs must stay O(n log n) via precomputed
+        // paragraph grapheme boundaries (no per-cluster backwards RI parity scan).
+        let ri_run = "\u{1F1E6}".repeat(24_000);
+        let ri_src = format!(
+            "#set page(width: 240pt, height: 240pt, margin: 20pt)\n#set text(font: \"Libertinus Serif\", size: 12pt)\n{ri_run}\n"
+        );
+        let ri_world =
+            FeatureWorld::new(&ri_src, Features::from_iter([Feature::EditorMetadata]));
+        let ri_doc = compile::<PagedDocument>(&ri_world)
+            .output
+            .expect("ri compile succeeds");
+        let mut ri_runs = Vec::new();
+        for page in ri_doc.pages() {
+            collect_text_run_metas(&page.frame, Point::zero(), &mut ri_runs);
+        }
+        let ri_clusters: usize =
+            ri_runs.iter().map(|(_, meta)| meta.clusters.len()).sum();
+        let ri_chars: usize = ri_runs
+            .iter()
+            .flat_map(|(_, meta)| meta.clusters.iter())
+            .map(|c| c.text.chars().count())
+            .sum();
+        assert_eq!(ri_chars, 24_000);
+        assert!(
+            (12_000..24_000).contains(&ri_clusters),
+            "expected intra-line RI pairs to coalesce: {ri_clusters}"
+        );
     }
 }

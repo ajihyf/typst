@@ -1655,6 +1655,7 @@ mod tests {
             indices: Vec::new(),
             spans: SpanMapper::new(),
             linebreaks: Vec::new(),
+            grapheme_boundaries: Vec::new(),
         };
         let mut locator = Locator::root().split();
         let frame =

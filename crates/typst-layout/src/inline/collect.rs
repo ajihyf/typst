@@ -432,9 +432,21 @@ impl SpanMapper {
     /// Collect all non-detached [`ClusterSpan`] pieces overlapping `range`,
     /// with piece ranges expressed relative to `range.start`.
     pub fn spans_in(&self, range: Range, span_offset: usize) -> EcoVec<ClusterSpan> {
+        self.spans_in_with_atomic_bounds(range, span_offset).0
+    }
+
+    /// Collect all non-detached [`ClusterSpan`] pieces overlapping `range`
+    /// along with the union byte span in `full_text` of any overlapping atomic
+    /// segments (e.g. expanded smart quotes that may split across BiDi runs).
+    pub fn spans_in_with_atomic_bounds(
+        &self,
+        range: Range,
+        span_offset: usize,
+    ) -> (EcoVec<ClusterSpan>, Option<Range>) {
         let mut out = EcoVec::new();
+        let mut atomic_bounds: Option<Range> = None;
         if range.is_empty() {
-            return out;
+            return (out, atomic_bounds);
         }
         let offset_u16: u16 = span_offset.saturating_as();
         let mut idx = self.entries.partition_point(|&(end, _)| end <= range.start);
@@ -444,6 +456,15 @@ impl SpanMapper {
                 break;
             }
             if entry_end > entry_start && !span.is_detached() {
+                let is_atomic = self.is_entry_atomic(idx);
+                if is_atomic {
+                    atomic_bounds = Some(match atomic_bounds {
+                        Some(prev) => {
+                            prev.start.min(entry_start)..prev.end.max(entry_end)
+                        }
+                        None => entry_start..entry_end,
+                    });
+                }
                 let overlap_start = range.start.max(entry_start);
                 let overlap_end = range.end.min(entry_end);
                 let sub = u16::try_from(overlap_start - entry_start)
@@ -452,11 +473,11 @@ impl SpanMapper {
                 out.push(ClusterSpan {
                     range: (overlap_start - range.start)..(overlap_end - range.start),
                     span: (span, sub),
-                    is_atomic: self.is_entry_atomic(idx),
+                    is_atomic,
                 });
             }
             idx += 1;
         }
-        out
+        (out, atomic_bounds)
     }
 }

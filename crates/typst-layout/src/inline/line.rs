@@ -605,23 +605,38 @@ pub fn commit(
     let underline_plan =
         plan_line_underlines(line, justification_ratio, extra_justification);
 
-    // Build the frames and determine the height and baseline.
-    let mut entries: Vec<CommitEntry> = Vec::with_capacity(line.items.len());
+    // Build the frames and determine the height and baseline. When
+    // `Feature::EditorMetadata` is disabled, keep the lean upstream
+    // `(Abs, Frame, LogicalIndex)` buffer so disabled compilations pay zero
+    // extra heap allocation.
+    let mut buffer = if emit_editor_meta {
+        CommitBuffer::Editor(Vec::with_capacity(line.items.len()))
+    } else {
+        CommitBuffer::Plain(Vec::with_capacity(line.items.len()))
+    };
     for (item_idx, &(idx, ref item)) in line.items.indexed_iter().enumerate() {
-        let mut push_frame = |offset: &mut Abs,
-                              frame: Frame,
-                              kind: CommitEntryKind,
-                              idx: LogicalIndex| {
-            let width = frame.width();
-            top.set_max(frame.baseline());
-            bottom.set_max(frame.size().y - frame.baseline());
-            entries.push(CommitEntry { offset: *offset, frame: Some(frame), kind, idx });
-            *offset += width;
-        };
+        let mut push_frame =
+            |offset: &mut Abs, frame: Frame, kind: CommitEntryKind, idx: LogicalIndex| {
+                let width = frame.width();
+                top.set_max(frame.baseline());
+                bottom.set_max(frame.size().y - frame.baseline());
+                match &mut buffer {
+                    CommitBuffer::Plain(frames) => frames.push((*offset, frame, idx)),
+                    CommitBuffer::Editor(entries) => entries.push(CommitEntry {
+                        offset: *offset,
+                        frame: Some(frame),
+                        kind,
+                        idx,
+                    }),
+                }
+                *offset += width;
+            };
 
         match &**item {
             Item::Absolute(v, _) => {
-                if emit_editor_meta && !v.is_zero() {
+                if !v.is_zero()
+                    && let CommitBuffer::Editor(entries) = &mut buffer
+                {
                     entries.push(CommitEntry {
                         offset,
                         frame: None,
@@ -644,7 +659,9 @@ pub fn commit(
                     }
                     push_frame(&mut offset, frame, CommitEntryKind::Barrier, idx);
                 } else {
-                    if emit_editor_meta && !amount.is_zero() {
+                    if !amount.is_zero()
+                        && let CommitBuffer::Editor(entries) = &mut buffer
+                    {
                         entries.push(CommitEntry {
                             offset,
                             frame: None,
@@ -664,6 +681,7 @@ pub fn commit(
                     engine,
                     p.text,
                     &p.spans,
+                    &p.grapheme_boundaries,
                     justification_ratio,
                     extra_justification,
                     underline_plan.as_ref(),
@@ -686,12 +704,15 @@ pub fn commit(
             Item::Tag(tag) => {
                 let mut frame = Frame::soft(Size::zero());
                 frame.push(Point::zero(), FrameItem::Tag((*tag).clone()));
-                entries.push(CommitEntry {
-                    offset,
-                    frame: Some(frame),
-                    kind: CommitEntryKind::Tag,
-                    idx,
-                });
+                match &mut buffer {
+                    CommitBuffer::Plain(frames) => frames.push((offset, frame, idx)),
+                    CommitBuffer::Editor(entries) => entries.push(CommitEntry {
+                        offset,
+                        frame: Some(frame),
+                        kind: CommitEntryKind::Tag,
+                        idx,
+                    }),
+                }
             }
             Item::Skip(_) => {}
         }
@@ -711,23 +732,30 @@ pub fn commit(
         add_par_line_marker(&mut output, marker, engine, locator, top);
     }
 
+    let align_shift = p.config.align.position(remaining);
+
     // Ensure that the final frame's items are in logical order rather than in
     // visual order. This is important because it affects the order of elements
     // during introspection and thus things like counters.
-    entries.sort_unstable_by_key(|entry| entry.idx);
-
-    if emit_editor_meta {
-        coalesce_line_text_runs(&mut entries, p.text);
-    }
-
-    let align_shift = p.config.align.position(remaining);
-
-    // Construct the line's frame.
-    for entry in entries {
-        if let Some(frame) = entry.frame {
-            let x = entry.offset + align_shift;
-            let y = top - frame.baseline();
-            output.push_frame(Point::new(x, y), frame);
+    match buffer {
+        CommitBuffer::Plain(mut frames) => {
+            frames.sort_unstable_by_key(|&(_, _, idx)| idx);
+            for (offset, frame, _) in frames {
+                let x = offset + align_shift;
+                let y = top - frame.baseline();
+                output.push_frame(Point::new(x, y), frame);
+            }
+        }
+        CommitBuffer::Editor(mut entries) => {
+            entries.sort_unstable_by_key(|entry| entry.idx);
+            coalesce_line_text_runs(&mut entries, p.text);
+            for entry in entries {
+                if let Some(frame) = entry.frame {
+                    let x = entry.offset + align_shift;
+                    let y = top - frame.baseline();
+                    output.push_frame(Point::new(x, y), frame);
+                }
+            }
         }
     }
 
@@ -754,6 +782,11 @@ pub fn commit(
 
     output.set_content_hint(line.eaten);
     Ok(output)
+}
+
+enum CommitBuffer {
+    Plain(Vec<(Abs, Frame, LogicalIndex)>),
+    Editor(Vec<CommitEntry>),
 }
 
 enum CommitEntryKind {

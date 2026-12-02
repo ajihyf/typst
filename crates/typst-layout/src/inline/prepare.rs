@@ -1,7 +1,9 @@
 use either::Either;
+use typst_library::Feature;
 use typst_library::layout::{Dir, Em};
 use typst_library::text::TextElem;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::*;
 
@@ -29,6 +31,11 @@ pub struct Preparation<'a> {
     pub spans: SpanMapper,
     /// Recorded `LinebreakElem` anchors when `Feature::EditorMetadata` is enabled.
     pub linebreaks: Vec<CollectedLinebreak<'a>>,
+    /// Precomputed UAX #29 extended grapheme byte boundaries over `text`
+    /// (`[0, ..., text.len()]`), populated only when `Feature::EditorMetadata`
+    /// is enabled so cluster boundary queries stay O(log n) even on long
+    /// regional-indicator runs while disabled compilations allocate nothing.
+    pub grapheme_boundaries: Vec<usize>,
 }
 
 impl<'a> Preparation<'a> {
@@ -123,6 +130,12 @@ pub fn prepare<'a>(
         add_cjk_latin_spacing(&mut items);
     }
 
+    let mut grapheme_boundaries = Vec::new();
+    if engine.library.features.is_enabled(Feature::EditorMetadata) && !text.is_empty() {
+        grapheme_boundaries.extend(text.grapheme_indices(true).map(|(i, _)| i));
+        grapheme_boundaries.push(text.len());
+    }
+
     Ok(Preparation {
         config,
         text,
@@ -131,6 +144,7 @@ pub fn prepare<'a>(
         indices,
         spans,
         linebreaks,
+        grapheme_boundaries,
     })
 }
 

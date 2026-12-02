@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use az::SaturatingAs;
 use comemo::Tracked;
-use ecow::{EcoString, EcoVec, eco_vec};
+use ecow::{EcoString, EcoVec};
 use rustybuzz::{BufferFlags, Feature, ShapePlan, UnicodeBuffer};
 use smallvec::{SmallVec, smallvec};
 use ttf_parser::Tag;
@@ -27,10 +27,10 @@ use typst_library::text::{
     language, variant,
 };
 use typst_library::visualize::FixedStroke;
+use typst_syntax::Span;
 use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
-use unicode_segmentation::GraphemeCursor;
 
 use super::{
     DrawnDecoEdge, Item, LineUnderlinePlan, Range, SpanMapper, UnderlineEntryKey,
@@ -379,6 +379,7 @@ impl<'a> ShapedText<'a> {
         engine: &Engine,
         full_text: &str,
         spans: &SpanMapper,
+        grapheme_boundaries: &[usize],
         justification_ratio: f64,
         extra_justification: Abs,
         underline_plan: Option<&LineUnderlinePlan>,
@@ -605,6 +606,7 @@ impl<'a> ShapedText<'a> {
             && let Some((run_meta, state)) = self.build_text_run_meta(
                 full_text,
                 spans,
+                grapheme_boundaries,
                 top,
                 size,
                 shift,
@@ -636,6 +638,7 @@ impl<'a> ShapedText<'a> {
         &self,
         full_text: &str,
         spans: &SpanMapper,
+        grapheme_boundaries: &[usize],
         top: Abs,
         size: Abs,
         shift: Abs,
@@ -766,8 +769,24 @@ impl<'a> ShapedText<'a> {
                 let slice = full_text
                     .get(clean.clone())
                     .map_or_else(EcoString::new, EcoString::from);
-                let g = grapheme_closed_range(full_text, clean.clone());
-                let pieces = spans.spans_in(clean.clone(), span_offset);
+                let (pieces, atomic_bounds) =
+                    spans.spans_in_with_atomic_bounds(clean.clone(), span_offset);
+                let mut g =
+                    grapheme_closed_range(grapheme_boundaries, full_text, clean.clone());
+                if let Some(atomic_bounds) = atomic_bounds {
+                    let atomic_g = grapheme_closed_range(
+                        grapheme_boundaries,
+                        full_text,
+                        atomic_bounds,
+                    );
+                    if !atomic_g.is_empty() {
+                        g = if g.is_empty() {
+                            atomic_g
+                        } else {
+                            g.start.min(atomic_g.start)..g.end.max(atomic_g.end)
+                        };
+                    }
+                }
                 let span = pieces.first().map_or_else(
                     || {
                         let mut fallback = spans.span_at(clean.start);
@@ -778,11 +797,30 @@ impl<'a> ShapedText<'a> {
                     |piece| piece.span,
                 );
                 (clean, slice, g, pieces, span)
+            } else if self.text == SHY_STR
+                && let Some(shy_start) = cluster_range.start.checked_sub(SHY.len_utf8())
+                && full_text.get(shy_start..cluster_range.start) == Some(SHY_STR)
+            {
+                // Explicit soft hyphen (`\u{00AD}`) materialized at a line break:
+                // attribute it to the actual `\u{00AD}` byte range immediately
+                // preceding `pos` rather than stealing the next line's first char.
+                let shy_range = shy_start..cluster_range.start;
+                let pieces = spans.spans_in(shy_range.clone(), span_offset);
+                let span = pieces.first().map_or_else(
+                    || {
+                        let mut fallback = spans.span_at(shy_range.start);
+                        fallback.1 =
+                            fallback.1.saturating_add(span_offset.saturating_as());
+                        fallback
+                    },
+                    |piece| piece.span,
+                );
+                (shy_range, EcoString::from(SHY_STR), 0..0, pieces, span)
             } else {
-                // Synthetic hyphens borrow static `SHY_STR` / `HYPHEN_STR` with
-                // `cluster_range = pos..pos + text.len()`; match `ShapedText::build`'s
-                // single `spans.span_at(pos)` lookup so a 2-byte `\u{AD}` never
-                // spans across two real source spans starting at `pos`.
+                // Layout-only synthetic hyphen (automatic discretionary hyphenation
+                // or repeated line-start hard hyphen): emit a detached span so it
+                // never steals real characters' caret offsets while still letting
+                // enclosing Inline Atoms union its visual bounds.
                 let text_start = cluster_range.start.saturating_sub(self.base);
                 let text_end =
                     cluster_range.end.saturating_sub(self.base).min(self.text.len());
@@ -790,18 +828,7 @@ impl<'a> ShapedText<'a> {
                     .text
                     .get(text_start..text_end)
                     .map_or_else(EcoString::new, EcoString::from);
-                let mut single_span = spans.span_at(cluster_range.start);
-                single_span.1 = single_span.1.saturating_add(span_offset.saturating_as());
-                let pieces = if single_span.0.is_detached() {
-                    EcoVec::new()
-                } else {
-                    eco_vec![ClusterSpan {
-                        range: 0..slice.len(),
-                        span: single_span,
-                        is_atomic: false,
-                    }]
-                };
-                (cluster_range, slice, 0..0, pieces, single_span)
+                (cluster_range, slice, 0..0, EcoVec::new(), (Span::detached(), 0))
             };
             let candidate = ShapedCluster {
                 span,
@@ -1340,39 +1367,14 @@ fn trim_bidi_embedding_range(full_text: &str, range: Range) -> Range {
     if start < end { start..end } else { range }
 }
 
-fn enclosing_grapheme_range(full_text: &str, offset: usize) -> Range {
-    if full_text.is_empty() || offset >= full_text.len() {
-        return offset..offset;
-    }
-    let mut pos = offset;
-    while pos > 0 && !full_text.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    let mut cursor = GraphemeCursor::new(pos, full_text.len(), true);
-    let start = if cursor.is_boundary(full_text, 0).unwrap_or(false) {
-        pos
-    } else {
-        cursor.prev_boundary(full_text, 0).ok().flatten().unwrap_or(0)
-    };
-    cursor.set_cursor(start);
-    let end = cursor
-        .next_boundary(full_text, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(full_text.len());
-    start..end
-}
-
-fn grapheme_closed_range(full_text: &str, range: Range) -> Range {
-    if range.is_empty() || range.end > full_text.len() {
+fn grapheme_closed_range(boundaries: &[usize], full_text: &str, range: Range) -> Range {
+    if range.is_empty() || range.end > full_text.len() || boundaries.len() < 2 {
         return 0..0;
     }
-    let start = enclosing_grapheme_range(full_text, range.start).start;
-    let last_char = full_text
-        .get(range.clone())
-        .and_then(|s| s.char_indices().next_back())
-        .map_or(range.start, |(i, _)| range.start + i);
-    let end = enclosing_grapheme_range(full_text, last_char).end;
+    let start_idx = boundaries.partition_point(|&b| b <= range.start).saturating_sub(1);
+    let start = boundaries[start_idx];
+    let end_idx = boundaries.partition_point(|&b| b < range.end);
+    let end = boundaries.get(end_idx).copied().unwrap_or(full_text.len());
     start..end
 }
 
@@ -1441,8 +1443,7 @@ pub(super) fn merge_cluster_into(
     let mut coalesced: EcoVec<ClusterSpan> = EcoVec::with_capacity(merged_spans.len());
     for piece in merged_spans {
         if let Some(prev) = coalesced.make_mut().last_mut() {
-            let contiguous_same_span = !prev.is_atomic
-                && !piece.is_atomic
+            let contiguous_same_span = prev.is_atomic == piece.is_atomic
                 && prev.span.0 == piece.span.0
                 && prev.range.end == piece.range.start
                 && usize::from(prev.span.1) + (prev.range.end - prev.range.start)
@@ -2791,7 +2792,7 @@ mod tests {
         let chain = StyleChain::new(styles);
         let shaped = shape(&engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
         let spans = SpanMapper::new();
-        shaped.build(&engine, text, &spans, 0.0, Abs::zero(), None, 0, None)
+        shaped.build(&engine, text, &spans, &[], 0.0, Abs::zero(), None, 0, None)
     }
 
     fn collect_text_and_shapes(
