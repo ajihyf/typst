@@ -1424,35 +1424,36 @@ office"#;
             .unwrap_or_else(|| panic!("missing W cluster: {clusters:#?}"));
         let shy_clusters: Vec<&&ShapedCluster> =
             clusters.iter().filter(|c| c.text == "\u{00AD}").collect();
-        let explicit_shy = shy_clusters
-            .iter()
-            .find(|c| !c.span.0.is_detached())
-            .unwrap_or_else(|| {
+        let explicit_shy =
+            shy_clusters.iter().find(|c| !c.is_synthetic).unwrap_or_else(|| {
                 panic!("missing explicit broken soft-hyphen cluster: {shy_clusters:#?}")
             });
+        assert!(!explicit_shy.span.0.is_detached(), "{explicit_shy:#?}");
         assert_eq!(explicit_shy.spans.len(), 1, "{explicit_shy:#?}");
         assert_ne!(
             explicit_shy.spans[0].span.0, w_cluster.span.0,
             "explicit soft hyphen must not steal #emph[W]'s span: shy={explicit_shy:#?}, w={w_cluster:#?}"
         );
 
-        // Automatic discretionary hyphenation (`supercalifragilistic`) must emit
-        // detached span + empty `spans` so it never steals real char offsets.
-        let auto_shy = shy_clusters
-            .iter()
-            .find(|c| c.span.0.is_detached())
-            .unwrap_or_else(|| {
-                panic!("missing detached auto-hyphenation cluster: {shy_clusters:#?}")
+        // Automatic discretionary hyphenation (`supercalifragilistic`) must set
+        // `is_synthetic = true` while preserving the enclosing source span so
+        // consumers suppress text cells yet still union source-map-only Inline Atoms.
+        let auto_shy =
+            shy_clusters.iter().find(|c| c.is_synthetic).unwrap_or_else(|| {
+                panic!("missing synthetic auto-hyphenation cluster: {shy_clusters:#?}")
             });
+        assert!(!auto_shy.span.0.is_detached(), "{auto_shy:#?}");
         assert!(auto_shy.spans.is_empty(), "{auto_shy:#?}");
 
-        // Polish repeated line-start hard hyphen must emit detached span + empty `spans`.
+        // Polish repeated line-start hard hyphen must also set `is_synthetic = true`
+        // with a non-detached enclosing span.
         let repeated_hard = clusters
             .iter()
-            .find(|c| c.text == "-" && c.span.0.is_detached())
+            .find(|c| c.text == "-" && c.is_synthetic)
             .unwrap_or_else(|| {
-                panic!("missing detached Polish repeated hard hyphen: {clusters:#?}")
+                panic!("missing synthetic Polish repeated hard hyphen: {clusters:#?}")
             });
+        assert!(!repeated_hard.span.0.is_detached(), "{repeated_hard:#?}");
         assert!(repeated_hard.spans.is_empty(), "{repeated_hard:#?}");
 
         // Custom smart quote `("fi", "fi")` ligated with preceding `f` -> one "ffi"

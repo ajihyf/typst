@@ -141,6 +141,10 @@ pub struct ShapedCluster {
     pub descent: Abs,
     /// Effective font size of the cluster's anchor glyph.
     pub font_size: Abs,
+    /// Whether this cluster is a layout-only synthetic glyph (such as an
+    /// automatic discretionary hyphen or a repeated line-start hard hyphen)
+    /// with no corresponding source character in the paragraph text.
+    pub is_synthetic: bool,
 }
 
 /// Non-visual metadata describing a laid-out visual line, attached to the

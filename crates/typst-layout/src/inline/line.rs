@@ -612,7 +612,7 @@ pub fn commit(
     let mut buffer = if emit_editor_meta {
         CommitBuffer::Editor(Vec::with_capacity(line.items.len()))
     } else {
-        CommitBuffer::Plain(Vec::with_capacity(line.items.len()))
+        CommitBuffer::Plain(Vec::new())
     };
     for (item_idx, &(idx, ref item)) in line.items.indexed_iter().enumerate() {
         let mut push_frame =

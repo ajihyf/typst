@@ -27,7 +27,6 @@ use typst_library::text::{
     language, variant,
 };
 use typst_library::visualize::FixedStroke;
-use typst_syntax::Span;
 use typst_utils::SliceExt;
 use unicode_bidi::{BidiInfo, Level as BidiLevel};
 use unicode_script::{Script, UnicodeScript};
@@ -764,72 +763,86 @@ impl<'a> ShapedText<'a> {
 
             let anchor = &all[anchor_idx];
             let (ascent, descent) = measure_typographic_font(&anchor.font, anchor.size);
-            let (clean_range, text, g_range, pieces, span) = if is_source_slice {
-                let clean = trim_bidi_embedding_range(full_text, cluster_range);
-                let slice = full_text
-                    .get(clean.clone())
-                    .map_or_else(EcoString::new, EcoString::from);
-                let (pieces, atomic_bounds) =
-                    spans.spans_in_with_atomic_bounds(clean.clone(), span_offset);
-                let mut g =
-                    grapheme_closed_range(grapheme_boundaries, full_text, clean.clone());
-                if let Some(atomic_bounds) = atomic_bounds {
-                    let atomic_g = grapheme_closed_range(
+            let (clean_range, text, g_range, pieces, span, is_synthetic) =
+                if is_source_slice {
+                    let clean = trim_bidi_embedding_range(full_text, cluster_range);
+                    let slice = full_text
+                        .get(clean.clone())
+                        .map_or_else(EcoString::new, EcoString::from);
+                    let (pieces, atomic_bounds) =
+                        spans.spans_in_with_atomic_bounds(clean.clone(), span_offset);
+                    let mut g = grapheme_closed_range(
                         grapheme_boundaries,
                         full_text,
-                        atomic_bounds,
+                        clean.clone(),
                     );
-                    if !atomic_g.is_empty() {
-                        g = if g.is_empty() {
-                            atomic_g
-                        } else {
-                            g.start.min(atomic_g.start)..g.end.max(atomic_g.end)
-                        };
+                    if let Some(atomic_bounds) = atomic_bounds {
+                        let atomic_g = grapheme_closed_range(
+                            grapheme_boundaries,
+                            full_text,
+                            atomic_bounds,
+                        );
+                        if !atomic_g.is_empty() {
+                            g = if g.is_empty() {
+                                atomic_g
+                            } else {
+                                g.start.min(atomic_g.start)..g.end.max(atomic_g.end)
+                            };
+                        }
                     }
-                }
-                let span = pieces.first().map_or_else(
-                    || {
-                        let mut fallback = spans.span_at(clean.start);
-                        fallback.1 =
-                            fallback.1.saturating_add(span_offset.saturating_as());
-                        fallback
-                    },
-                    |piece| piece.span,
-                );
-                (clean, slice, g, pieces, span)
-            } else if self.text == SHY_STR
-                && let Some(shy_start) = cluster_range.start.checked_sub(SHY.len_utf8())
-                && full_text.get(shy_start..cluster_range.start) == Some(SHY_STR)
-            {
-                // Explicit soft hyphen (`\u{00AD}`) materialized at a line break:
-                // attribute it to the actual `\u{00AD}` byte range immediately
-                // preceding `pos` rather than stealing the next line's first char.
-                let shy_range = shy_start..cluster_range.start;
-                let pieces = spans.spans_in(shy_range.clone(), span_offset);
-                let span = pieces.first().map_or_else(
-                    || {
-                        let mut fallback = spans.span_at(shy_range.start);
-                        fallback.1 =
-                            fallback.1.saturating_add(span_offset.saturating_as());
-                        fallback
-                    },
-                    |piece| piece.span,
-                );
-                (shy_range, EcoString::from(SHY_STR), 0..0, pieces, span)
-            } else {
-                // Layout-only synthetic hyphen (automatic discretionary hyphenation
-                // or repeated line-start hard hyphen): emit a detached span so it
-                // never steals real characters' caret offsets while still letting
-                // enclosing Inline Atoms union its visual bounds.
-                let text_start = cluster_range.start.saturating_sub(self.base);
-                let text_end =
-                    cluster_range.end.saturating_sub(self.base).min(self.text.len());
-                let slice = self
-                    .text
-                    .get(text_start..text_end)
-                    .map_or_else(EcoString::new, EcoString::from);
-                (cluster_range, slice, 0..0, EcoVec::new(), (Span::detached(), 0))
-            };
+                    let span = pieces.first().map_or_else(
+                        || {
+                            let mut fallback = spans.span_at(clean.start);
+                            fallback.1 =
+                                fallback.1.saturating_add(span_offset.saturating_as());
+                            fallback
+                        },
+                        |piece| piece.span,
+                    );
+                    (clean, slice, g, pieces, span, false)
+                } else if self.text == SHY_STR
+                    && let Some(shy_start) =
+                        cluster_range.start.checked_sub(SHY.len_utf8())
+                    && full_text.get(shy_start..cluster_range.start) == Some(SHY_STR)
+                {
+                    // Explicit soft hyphen (`\u{00AD}`) materialized at a line break:
+                    // attribute it to the actual `\u{00AD}` byte range immediately
+                    // preceding `pos` rather than stealing the next line's first char.
+                    let shy_range = shy_start..cluster_range.start;
+                    let pieces = spans.spans_in(shy_range.clone(), span_offset);
+                    let span = pieces.first().map_or_else(
+                        || {
+                            let mut fallback = spans.span_at(shy_range.start);
+                            fallback.1 =
+                                fallback.1.saturating_add(span_offset.saturating_as());
+                            fallback
+                        },
+                        |piece| piece.span,
+                    );
+                    (shy_range, EcoString::from(SHY_STR), 0..0, pieces, span, false)
+                } else {
+                    // Layout-only synthetic hyphen (automatic discretionary hyphenation
+                    // or repeated line-start hard hyphen): mark `is_synthetic = true`
+                    // and attach the enclosing source span at the break boundary so
+                    // consumers suppress editable text cells (zero caret collisions)
+                    // while still letting source-map-only Inline Atoms union its bounds.
+                    let text_start = cluster_range.start.saturating_sub(self.base);
+                    let text_end =
+                        cluster_range.end.saturating_sub(self.base).min(self.text.len());
+                    let slice = self
+                        .text
+                        .get(text_start..text_end)
+                        .map_or_else(EcoString::new, EcoString::from);
+                    let span_probe = if self.text == SHY_STR {
+                        cluster_range.start.saturating_sub(1)
+                    } else {
+                        cluster_range.start
+                    };
+                    let mut single_span = spans.span_at(span_probe);
+                    single_span.1 =
+                        single_span.1.saturating_add(span_offset.saturating_as());
+                    (cluster_range, slice, 0..0, EcoVec::new(), single_span, true)
+                };
             let candidate = ShapedCluster {
                 span,
                 spans: pieces,
@@ -840,6 +853,7 @@ impl<'a> ShapedText<'a> {
                 ascent,
                 descent,
                 font_size: anchor.size,
+                is_synthetic,
             };
             let cand_meta =
                 ClusterRangeMeta { text_range: clean_range, grapheme_range: g_range };
@@ -1396,16 +1410,26 @@ pub(super) fn merge_cluster_into(
 
     if src.width > Abs::zero() {
         if target.width > Abs::zero() {
-            let left = target.x.min(src_x);
-            let right = (target.x + target.width).max(src_x + src.width);
-            if src.width > target.width {
-                target.baseline = src_baseline;
-                target.ascent = src.ascent;
-                target.descent = src.descent;
-                target.font_size = src.font_size;
+            let target_right = target.x + target.width;
+            let src_right = src_x + src.width;
+            // Only union visual bounds when the merged fragments touch or
+            // overlap; visually discontiguous BiDi fragments of a custom smart
+            // quote (separated by intervening characters from other tokens)
+            // still coalesce logically into one cell without inflating the
+            // highlight rectangle across unrelated neighbors.
+            let tol = Abs::pt(0.25);
+            if src_x <= target_right + tol && target.x <= src_right + tol {
+                let left = target.x.min(src_x);
+                let right = target_right.max(src_right);
+                if src.width > target.width {
+                    target.baseline = src_baseline;
+                    target.ascent = src.ascent;
+                    target.descent = src.descent;
+                    target.font_size = src.font_size;
+                }
+                target.x = left;
+                target.width = right - left;
             }
-            target.x = left;
-            target.width = right - left;
         } else {
             target.x = src_x;
             target.width = src.width;
