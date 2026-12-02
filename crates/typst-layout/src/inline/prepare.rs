@@ -27,6 +27,8 @@ pub struct Preparation<'a> {
     pub indices: Vec<usize>,
     /// The span mapper.
     pub spans: SpanMapper,
+    /// Recorded `LinebreakElem` anchors when `Feature::EditorMetadata` is enabled.
+    pub linebreaks: Vec<CollectedLinebreak<'a>>,
 }
 
 impl<'a> Preparation<'a> {
@@ -34,6 +36,16 @@ impl<'a> Preparation<'a> {
     pub fn get(&self, offset: usize) -> &(Range, Item<'a>) {
         let idx = self.indices.get(offset).copied().unwrap_or(0);
         &self.items[idx]
+    }
+
+    /// Find the index of the last recorded `LinebreakElem` within `range`, if any.
+    pub fn linebreak_index_in(&self, range: Range) -> Option<usize> {
+        if self.linebreaks.is_empty() || range.is_empty() {
+            return None;
+        }
+        let idx = self.linebreaks.partition_point(|lb| lb.offset < range.end);
+        let candidate = idx.checked_sub(1)?;
+        (self.linebreaks[candidate].offset >= range.start).then_some(candidate)
     }
 
     /// Iterate over the items that intersect the given `sliced` range alongside
@@ -69,6 +81,7 @@ pub fn prepare<'a>(
     text: &'a str,
     segments: Vec<Segment<'a>>,
     spans: SpanMapper,
+    linebreaks: Vec<CollectedLinebreak<'a>>,
 ) -> SourceResult<Preparation<'a>> {
     let default_level = match config.dir {
         Dir::RTL => BidiLevel::rtl(),
@@ -117,6 +130,7 @@ pub fn prepare<'a>(
         items,
         indices,
         spans,
+        linebreaks,
     })
 }
 

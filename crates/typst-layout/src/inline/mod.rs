@@ -26,7 +26,7 @@ use typst_library::text::{Costs, Lang, TextElem};
 use typst_library::{Library, World};
 use typst_utils::{LazyHash, Numeric, Protected, SliceExt};
 
-use self::collect::{Item, Segment, SpanMapper, collect};
+use self::collect::{CollectedLinebreak, Item, Segment, SpanMapper, collect};
 use self::deco::{
     DrawnDecoEdge, LineUnderlinePlan, UnderlineEntryKey, decorate,
     decorate_emphasis_marks, plan_line_underlines,
@@ -167,11 +167,12 @@ fn layout_inline_impl<'a>(
     let config = configuration(base, children, shared, par);
 
     // Collect all text into one string for BiDi analysis.
-    let (text, segments, spans) = collect(children, engine, locator, &config, region)?;
+    let (text, segments, spans, linebreaks) =
+        collect(children, engine, locator, &config, region)?;
 
     // Perform BiDi analysis and performs some preparation steps before we
     // proceed to line breaking.
-    let p = prepare(engine, &config, &text, segments, spans)?;
+    let p = prepare(engine, &config, &text, segments, spans, linebreaks)?;
 
     // Break the text into lines.
     let lines = linebreak(engine, &p, region.x - config.hanging_indent);

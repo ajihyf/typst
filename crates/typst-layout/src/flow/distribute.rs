@@ -331,7 +331,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
 
         // Lay out the block.
         let (frame, spill) = multi.layout(self.composer.engine, self.regions)?;
-        if frame.is_empty()
+        if frame.is_content_empty()
             && spill.as_ref().is_some_and(|s| s.exist_non_empty_frame)
             && self.regions.may_progress()
         {
@@ -408,7 +408,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
             {
                 self.sticky = Some(self.snapshot());
             }
-        } else if !frame.is_empty() {
+        } else if !frame.is_content_empty() {
             // If the frame isn't sticky, we can forget a previous snapshot. We
             // interrupt a group of sticky blocks, if there was one, so we reset
             // the saved stickable check for the next group of sticky blocks.

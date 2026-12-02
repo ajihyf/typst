@@ -29,6 +29,49 @@ pub struct Frame {
     ///
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
+    /// Optional non-visual visual-line layout metadata emitted when
+    /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
+    line_meta: Option<Arc<LineMetadata>>,
+}
+
+/// Non-visual metadata describing a laid-out visual line, attached to the
+/// line's [`Frame`] when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata)
+/// is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LineMetadata {
+    /// Typographic ascent above the line's baseline (resolved from font
+    /// `ascender` metrics of core text runs, falling back to shifted text or
+    /// layout ascent).
+    pub ascent: Abs,
+    /// Typographic descent below the line's baseline (resolved from font
+    /// `-descender` metrics of core text runs, falling back to shifted text or
+    /// layout descent).
+    pub descent: Abs,
+    /// Dominant font size of the line's text.
+    pub font_size: Abs,
+    /// Whether the line contains any visible non-empty content (glyphs,
+    /// shapes, images, or non-empty inline frames).
+    pub has_visible_content: bool,
+    /// Anchor metadata for a [`LinebreakElem`](crate::text::LinebreakElem)
+    /// terminating this visual line, if any.
+    pub linebreak: Option<LinebreakAnchor>,
+}
+
+/// Anchor metadata for a [`LinebreakElem`](crate::text::LinebreakElem)
+/// terminating a visual line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinebreakAnchor {
+    /// Source span of the `LinebreakElem`.
+    pub span: Span,
+    /// Horizontal caret position of the linebreak relative to the line frame's
+    /// left edge.
+    pub x: Abs,
+    /// Resolved `text.size` in effect at the `LinebreakElem`.
+    pub font_size: Abs,
+    /// Typographic ascent of the font in effect at the `LinebreakElem`.
+    pub ascent: Abs,
+    /// Typographic descent of the font in effect at the `LinebreakElem`.
+    pub descent: Abs,
 }
 
 /// Constructor, accessors and setters.
@@ -45,6 +88,7 @@ impl Frame {
             items: Arc::new(LazyHash::new(vec![])),
             content_hint: '\0',
             kind,
+            line_meta: None,
         }
     }
 
@@ -74,6 +118,16 @@ impl Frame {
         self.content_hint
     }
 
+    /// Optional non-visual visual-line layout metadata, if retained.
+    pub fn line_meta(&self) -> Option<&LineMetadata> {
+        self.line_meta.as_deref()
+    }
+
+    /// Attach non-visual visual-line layout metadata to this frame.
+    pub fn set_line_meta(&mut self, meta: LineMetadata) {
+        self.line_meta = Some(Arc::new(meta));
+    }
+
     /// Sets the frame's hardness.
     pub fn set_kind(&mut self, kind: FrameKind) {
         self.kind = kind;
@@ -93,6 +147,33 @@ impl Frame {
     /// Whether the frame contains no items.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Whether this frame is empty of real items, ignoring soft line-frame
+    /// wrappers retained solely for [`LineMetadata`].
+    ///
+    /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
+    /// disabled, this is identical to [`Self::is_empty`].
+    pub fn is_content_empty(&self) -> bool {
+        self.is_empty() || self.is_editor_meta_only()
+    }
+
+    fn is_editor_meta_only(&self) -> bool {
+        !self.items.is_empty()
+            && self.items.iter().all(|(_, item)| match item {
+                FrameItem::Group(group)
+                    if group.frame.kind().is_soft()
+                        && group.frame.content_hint == '\0'
+                        && group.transform.is_identity()
+                        && group.clip.is_none()
+                        && group.label.is_none()
+                        && group.parent.is_none() =>
+                {
+                    (group.frame.line_meta.is_some() && group.frame.is_empty())
+                        || group.frame.is_editor_meta_only()
+                }
+                _ => false,
+            })
     }
 
     /// The size of the frame.
@@ -239,8 +320,11 @@ impl Frame {
     /// Whether the given frame should be inlined.
     fn should_inline(&self, frame: &Frame) -> bool {
         let c = frame.content_hint == '\0';
-        // We do not inline big frames and hard frames.
-        c && frame.kind().is_soft() && (self.items.is_empty() || frame.items.len() <= 5)
+        // We do not inline big frames, hard frames, or frames carrying layout
+        // metadata.
+        c && frame.line_meta.is_none()
+            && frame.kind().is_soft()
+            && (self.items.is_empty() || frame.items.len() <= 5)
     }
 
     /// Inline a frame at the given layer.
@@ -298,6 +382,7 @@ impl Frame {
         } else {
             self.items = Arc::new(LazyHash::new(vec![]));
         }
+        self.line_meta = None;
     }
 
     /// Adjust the frame's size, translate the original content by an offset
@@ -320,6 +405,11 @@ impl Frame {
             if let Some(baseline) = &mut self.baseline {
                 *baseline += offset.y;
             }
+            if let Some(meta) = &mut self.line_meta
+                && let Some(lb) = &mut Arc::make_mut(meta).linebreak
+            {
+                lb.x += offset.x;
+            }
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;
             }
@@ -329,6 +419,11 @@ impl Frame {
     /// Move the contents of the frame without changing the baseline.
     pub fn translate_visual(&mut self, offset: Point) {
         if !offset.is_zero() {
+            if let Some(meta) = &mut self.line_meta
+                && let Some(lb) = &mut Arc::make_mut(meta).linebreak
+            {
+                lb.x += offset.x;
+            }
             for (point, _) in Arc::make_mut(&mut self.items).iter_mut() {
                 *point += offset;
             }
@@ -337,6 +432,7 @@ impl Frame {
 
     /// Hide all content in the frame, but keep metadata.
     pub fn hide(&mut self) {
+        self.line_meta = None;
         self.retain(|item| match item {
             FrameItem::Group(group) => {
                 group.frame.hide();

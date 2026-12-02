@@ -274,12 +274,15 @@ pub enum Feature {
     Html,
     Bundle,
     A11yExtras,
+    /// Retain non-visual visual-line layout metadata on output
+    /// [`Frame`](crate::layout::Frame)s for interactive editors.
+    EditorMetadata,
 }
 
 impl Feature {
     /// Iterates over all available features.
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::Html, Self::Bundle, Self::A11yExtras].into_iter()
+        [Self::Html, Self::Bundle, Self::A11yExtras, Self::EditorMetadata].into_iter()
     }
 }
 

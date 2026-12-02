@@ -210,7 +210,8 @@ pub fn layout_multi_block(
     // a non-empty one follows.
     let mut skip_first = false;
     if let [first, rest @ ..] = fragment.as_slice() {
-        skip_first = first.is_empty() && rest.iter().any(|frame| !frame.is_empty());
+        skip_first = first.is_content_empty()
+            && rest.iter().any(|frame| !frame.is_content_empty());
     }
 
     // Post-process to apply insets, clipping, fills, and strokes.

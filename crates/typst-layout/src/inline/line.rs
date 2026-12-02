@@ -1,16 +1,19 @@
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 
+use typst_library::Feature;
 use typst_library::engine::Engine;
 use typst_library::introspection::{SplitLocator, Tag, TagFlags};
-use typst_library::layout::{Abs, Dir, Em, Fr, Frame, FrameItem, Point};
+use typst_library::layout::{
+    Abs, Dir, Em, Fr, Frame, FrameItem, LineMetadata, LinebreakAnchor, Point,
+};
 use typst_library::model::ParLineMarker;
 use typst_library::text::{Lang, TextElem, families, variant};
 use typst_utils::Numeric;
 
 use super::*;
 use crate::inline::linebreak::Trim;
-use crate::inline::shaping::Adjustability;
+use crate::inline::shaping::{Adjustability, measure_style_typographic};
 use crate::modifiers::layout_and_modify;
 
 const SHY: char = '\u{ad}';
@@ -40,6 +43,9 @@ pub struct Line<'a> {
     /// Whether the line ends with a hyphen or dash, either naturally or through
     /// hyphenation.
     pub dash: Option<Dash>,
+    /// Index into [`Preparation::linebreaks`] if this line ended with a
+    /// `LinebreakElem` while `Feature::EditorMetadata` is enabled.
+    pub linebreak: Option<usize>,
 }
 
 impl Line<'_> {
@@ -51,6 +57,7 @@ impl Line<'_> {
             justify: false,
             eaten: '\0',
             dash: None,
+            linebreak: None,
         }
     }
 
@@ -155,6 +162,7 @@ pub fn line<'a>(
     // Trim the line at the end, if necessary for this breakpoint.
     let trim = breakpoint.trim(range.start, full);
     let trimmed_range = range.start..trim.layout;
+    let linebreak = p.linebreak_index_in(trim.shaping..range.end);
 
     // Collect the items for the line.
     let mut items = Items::new();
@@ -194,7 +202,7 @@ pub fn line<'a>(
     // Compute the line's width.
     let width = items.iter().map(Item::natural_width).sum();
 
-    Line { items, eaten, width, justify, dash }
+    Line { items, eaten, width, justify, dash, linebreak }
 }
 
 /// Collects / reshapes all items for the line with the given `range`.
@@ -561,6 +569,9 @@ pub fn commit(
 
     let mut top = Abs::zero();
     let mut bottom = Abs::zero();
+    let emit_editor_meta = engine.library.features.is_enabled(Feature::EditorMetadata);
+    let start_offset = offset;
+    let mut line_meta_acc = emit_editor_meta.then(LineMetaAccum::default);
 
     // Plan unified cross-run underline metrics across the visual line before
     // building individual text frames.
@@ -590,12 +601,18 @@ pub fn commit(
                         layout_box(elem, engine, loc.relayout(), styles, region)
                     })?;
                     apply_shift(&engine.world, &mut frame, *styles);
+                    if let Some(acc) = &mut line_meta_acc {
+                        acc.observe_frame(&frame);
+                    }
                     push(&mut offset, frame, idx);
                 } else {
                     offset += amount;
                 }
             }
             Item::Text(shaped) => {
+                if let Some(acc) = &mut line_meta_acc {
+                    acc.observe_text(engine, shaped);
+                }
                 let frame = shaped.build(
                     engine,
                     &p.spans,
@@ -607,6 +624,9 @@ pub fn commit(
                 push(&mut offset, frame, idx);
             }
             Item::Frame(frame) => {
+                if let Some(acc) = &mut line_meta_acc {
+                    acc.observe_frame(frame);
+                }
                 push(&mut offset, frame.clone(), idx);
             }
             Item::Tag(tag) => {
@@ -617,6 +637,7 @@ pub fn commit(
             Item::Skip(_) => {}
         }
     }
+    let end_offset = offset;
 
     // Remaining space is distributed now.
     if !fr.is_zero() {
@@ -636,15 +657,127 @@ pub fn commit(
     // during introspection and thus things like counters.
     frames.sort_unstable_by_key(|(_, _, idx)| *idx);
 
+    let align_shift = p.config.align.position(remaining);
+
     // Construct the line's frame.
     for (offset, frame, _) in frames {
-        let x = offset + p.config.align.position(remaining);
+        let x = offset + align_shift;
         let y = top - frame.baseline();
         output.push_frame(Point::new(x, y), frame);
     }
 
+    if let Some(acc) = line_meta_acc {
+        let linebreak = line.linebreak.and_then(|i| p.linebreaks.get(i)).map(|lb| {
+            let lb_x = match p.config.dir {
+                Dir::RTL => start_offset + align_shift,
+                _ => end_offset + align_shift,
+            };
+            let (font_size, ascent, descent) =
+                measure_style_typographic(engine, lb.styles);
+            LinebreakAnchor { span: lb.span, x: lb_x, font_size, ascent, descent }
+        });
+        if let Some(meta) = acc.finish(top, bottom, p.config.font_size, linebreak) {
+            output.set_line_meta(meta);
+        }
+    }
+
     output.set_content_hint(line.eaten);
     Ok(output)
+}
+
+#[derive(Default)]
+struct LineMetaAccum {
+    has_visible_content: bool,
+    has_core: bool,
+    core_ascent: Abs,
+    core_descent: Abs,
+    core_font_size: Abs,
+    has_fallback: bool,
+    fallback_ascent: Abs,
+    fallback_descent: Abs,
+    fallback_font_size: Abs,
+    has_shifted: bool,
+    shifted_ascent: Abs,
+    shifted_descent: Abs,
+    shifted_font_size: Abs,
+}
+
+impl LineMetaAccum {
+    fn observe_frame(&mut self, frame: &Frame) {
+        if !frame.size().is_zero() || frame_has_visible_item(frame) {
+            self.has_visible_content = true;
+        }
+    }
+
+    fn observe_text(&mut self, engine: &Engine, shaped: &ShapedText) {
+        let has_glyphs = !shaped.glyphs.is_empty();
+        if has_glyphs {
+            self.has_visible_content = true;
+        }
+        let (ascent, descent) = shaped.measure_typographic(engine);
+        let size = shaped.styles.resolve(TextElem::size);
+        let is_shifted = shaped.styles.get_ref(TextElem::shift_settings).is_some()
+            || !shaped.styles.resolve(TextElem::baseline).is_zero();
+
+        if has_glyphs && !is_shifted {
+            self.has_core = true;
+            self.core_ascent.set_max(ascent);
+            self.core_descent.set_max(descent);
+            self.core_font_size.set_max(size);
+        } else if !has_glyphs {
+            self.has_fallback = true;
+            self.fallback_ascent.set_max(ascent);
+            self.fallback_descent.set_max(descent);
+            self.fallback_font_size.set_max(size);
+        } else {
+            self.has_shifted = true;
+            self.shifted_ascent.set_max(ascent);
+            self.shifted_descent.set_max(descent);
+            self.shifted_font_size.set_max(size);
+        }
+    }
+
+    fn finish(
+        self,
+        layout_top: Abs,
+        layout_bottom: Abs,
+        fallback_font_size: Abs,
+        linebreak: Option<LinebreakAnchor>,
+    ) -> Option<LineMetadata> {
+        if !self.has_visible_content && linebreak.is_none() {
+            return None;
+        }
+        let (ascent, descent, font_size) = if self.has_core {
+            (self.core_ascent, self.core_descent, self.core_font_size)
+        } else if self.has_fallback {
+            (self.fallback_ascent, self.fallback_descent, self.fallback_font_size)
+        } else if self.has_shifted {
+            (self.shifted_ascent, self.shifted_descent, self.shifted_font_size)
+        } else if let Some(lb) = linebreak
+            && !self.has_visible_content
+        {
+            (lb.ascent, lb.descent, lb.font_size)
+        } else {
+            (layout_top, layout_bottom, fallback_font_size)
+        };
+        Some(LineMetadata {
+            ascent,
+            descent,
+            font_size,
+            has_visible_content: self.has_visible_content,
+            linebreak,
+        })
+    }
+}
+
+fn frame_has_visible_item(frame: &Frame) -> bool {
+    frame.items().any(|(_, item)| match item {
+        FrameItem::Tag(_) => false,
+        FrameItem::Group(group) => {
+            !group.frame.size().is_zero() || frame_has_visible_item(&group.frame)
+        }
+        _ => true,
+    })
 }
 
 /// Adds a paragraph line marker to a paragraph line's output frame if

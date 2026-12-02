@@ -3063,6 +3063,7 @@ dependencies = [
  "comemo",
  "ecow",
  "rustc-hash",
+ "typst-assets",
  "typst-eval",
  "typst-html",
  "typst-layout",

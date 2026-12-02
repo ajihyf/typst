@@ -1,3 +1,4 @@
+use typst_library::Feature;
 use typst_library::diag::warning;
 use typst_library::foundations::{Packed, Resolve};
 use typst_library::introspection::{SplitLocator, Tag, TagElem};
@@ -118,6 +119,17 @@ impl Segment<'_> {
     }
 }
 
+/// A recorded `LinebreakElem` collected when [`Feature::EditorMetadata`] is enabled.
+#[derive(Debug, Clone, Copy)]
+pub struct CollectedLinebreak<'a> {
+    /// Byte offset of the linebreak character in the collected paragraph string.
+    pub offset: usize,
+    /// Source span of the `LinebreakElem`.
+    pub span: Span,
+    /// Style chain active at the `LinebreakElem`.
+    pub styles: StyleChain<'a>,
+}
+
 /// Collects all text into one string and a collection of segments that
 /// correspond to pieces of that string. This also performs string-level
 /// preprocessing like case transformations.
@@ -128,7 +140,8 @@ pub fn collect<'a>(
     locator: &mut SplitLocator<'a>,
     config: &Config,
     region: Size,
-) -> SourceResult<(String, Vec<Segment<'a>>, SpanMapper)> {
+) -> SourceResult<(String, Vec<Segment<'a>>, SpanMapper, Vec<CollectedLinebreak<'a>>)> {
+    let record_linebreaks = engine.library.features.is_enabled(Feature::EditorMetadata);
     let mut collector = Collector::new(2 + children.len());
     let mut quoter = SmartQuoter::new();
 
@@ -183,6 +196,13 @@ pub fn collect<'a>(
                 ),
             });
         } else if let Some(elem) = child.to_packed::<LinebreakElem>() {
+            if record_linebreaks {
+                collector.linebreaks.push(CollectedLinebreak {
+                    offset: collector.full.len(),
+                    span: elem.span(),
+                    styles,
+                });
+            }
             collector.push_text(
                 if elem.justify.get(styles) { "\u{2028}" } else { "\n" },
                 styles,
@@ -247,7 +267,7 @@ pub fn collect<'a>(
         collector.spans.push(len, child.span());
     }
 
-    Ok((collector.full, collector.segments, collector.spans))
+    Ok((collector.full, collector.segments, collector.spans, collector.linebreaks))
 }
 
 /// Collects segments.
@@ -255,6 +275,7 @@ struct Collector<'a> {
     full: String,
     segments: Vec<Segment<'a>>,
     spans: SpanMapper,
+    linebreaks: Vec<CollectedLinebreak<'a>>,
 }
 
 impl<'a> Collector<'a> {
@@ -263,6 +284,7 @@ impl<'a> Collector<'a> {
             full: String::new(),
             segments: Vec::with_capacity(capacity),
             spans: SpanMapper::new(),
+            linebreaks: Vec::new(),
         }
     }
 

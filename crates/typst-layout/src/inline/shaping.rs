@@ -618,33 +618,9 @@ impl<'a> ShapedText<'a> {
         };
 
         if self.glyphs.is_fully_empty() {
-            // When there are no glyphs, prefer the first available explicit
-            // font without a restricted `covers` range (such as
-            // `latin-in-cjk`), falling back to the first available explicit
-            // font before resorting to built-in fallback families.
-            let world = engine.world;
-            let book = world.book();
-            let variations = self.styles.get_cloned(TextElem::variations);
-            let select = |family: &FontFamily| {
-                book.select(family.as_str(), self.variant)
-                    .and_then(|id| world.font(id))
-                    .map(|font| font.instantiate(self.variant, size, &variations))
-            };
-            let explicit = self.styles.get_ref(TextElem::font);
-            let font = explicit
-                .into_iter()
-                .filter(|family| family.covers().is_none())
-                .find_map(&select)
-                .or_else(|| {
-                    explicit
-                        .into_iter()
-                        .filter(|family| family.covers().is_some())
-                        .find_map(&select)
-                })
-                .or_else(|| {
-                    families(self.styles).skip(explicit.0.len()).find_map(&select)
-                });
-            if let Some(font) = font {
+            if let Some(font) =
+                select_primary_font(engine, self.styles, self.variant, size)
+            {
                 expand(&font, TextEdgeBounds::Zero);
             }
         } else {
@@ -654,6 +630,45 @@ impl<'a> ShapedText<'a> {
         }
 
         (top, bottom)
+    }
+
+    /// Measure the typographic ascender and descender extent of this text for
+    /// editor line metadata.
+    pub(super) fn measure_typographic(&self, engine: &Engine) -> (Abs, Abs) {
+        let mut ascent = Abs::zero();
+        let mut descent = Abs::zero();
+
+        if self.glyphs.is_fully_empty() {
+            let size = self.styles.resolve(TextElem::size);
+            if let Some(font) =
+                select_primary_font(engine, self.styles, self.variant, size)
+            {
+                (ascent, descent) = measure_typographic_font(&font, size);
+            }
+        } else {
+            let iter = if self.glyphs.is_empty() {
+                self.glyphs.all().iter()
+            } else {
+                self.glyphs.iter()
+            };
+            for g in iter {
+                let (a, d) = measure_typographic_font(&g.font, g.size);
+                ascent.set_max(a);
+                descent.set_max(d);
+            }
+        }
+
+        if ascent + descent <= Abs::zero() {
+            let (top, bottom) = self.measure(engine);
+            if top + bottom > Abs::zero() {
+                (top.max(Abs::zero()), bottom.max(Abs::zero()))
+            } else {
+                let size = self.styles.resolve(TextElem::size);
+                (size * 0.85, size * 0.25)
+            }
+        } else {
+            (ascent, descent)
+        }
     }
 
     /// How many glyphs are in the text where we can insert additional
@@ -862,6 +877,72 @@ impl Debug for ShapedText<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         self.text.fmt(f)
     }
+}
+
+/// Selects the primary font for an empty text run or linebreak anchor,
+/// preferring the first available explicit font without a restricted `covers`
+/// range (such as `latin-in-cjk`), then the first available explicit font,
+/// before falling back to built-in fallback families.
+pub(super) fn select_primary_font(
+    engine: &Engine,
+    styles: StyleChain,
+    font_variant: FontVariant,
+    size: Abs,
+) -> Option<FontInstance> {
+    let world = engine.world;
+    let book = world.book();
+    let variations = styles.get_cloned(TextElem::variations);
+    let select = |family: &FontFamily| {
+        book.select(family.as_str(), font_variant)
+            .and_then(|id| world.font(id))
+            .map(|font| font.instantiate(font_variant, size, &variations))
+    };
+    let explicit = styles.get_ref(TextElem::font);
+    explicit
+        .into_iter()
+        .filter(|family| family.covers().is_none())
+        .find_map(&select)
+        .or_else(|| {
+            explicit
+                .into_iter()
+                .filter(|family| family.covers().is_some())
+                .find_map(&select)
+        })
+        .or_else(|| families(styles).skip(explicit.0.len()).find_map(&select))
+}
+
+/// Returns non-negative typographic `(ascender, -descender)` for a font at `size`.
+pub(super) fn measure_typographic_font(font: &FontInstance, size: Abs) -> (Abs, Abs) {
+    let metrics = font.metrics();
+    let ascent = metrics.ascender.at(size).max(Abs::zero());
+    let descent = (-metrics.descender).at(size).max(Abs::zero());
+    (ascent, descent)
+}
+
+/// Resolves `(font_size, typographic_ascent, typographic_descent)` for a style
+/// chain (used for empty lines and `LinebreakElem` anchors).
+pub(super) fn measure_style_typographic(
+    engine: &Engine,
+    styles: StyleChain,
+) -> (Abs, Abs, Abs) {
+    let size = styles.resolve(TextElem::size);
+    let var = variant(styles);
+    if let Some(font) = select_primary_font(engine, styles, var, size) {
+        let (ascent, descent) = measure_typographic_font(&font, size);
+        if ascent + descent > Abs::zero() {
+            return (size, ascent, descent);
+        }
+        let (top, bottom) = font.edges(
+            styles.get(TextElem::top_edge),
+            styles.get(TextElem::bottom_edge),
+            size,
+            TextEdgeBounds::Zero,
+        );
+        if top + bottom > Abs::zero() {
+            return (size, top.max(Abs::zero()), bottom.max(Abs::zero()));
+        }
+    }
+    (size, size * 0.85, size * 0.25)
 }
 
 /// Group a range of text by BiDi level and script, shape the runs and generate

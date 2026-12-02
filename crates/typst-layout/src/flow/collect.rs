@@ -447,7 +447,7 @@ fn layout_single_impl(
     layout_and_modify(styles, |styles| {
         layout_single_block(elem, &mut engine, locator, styles, region).map(
             |mut frame| {
-                if !frame.is_empty() {
+                if !frame.is_content_empty() {
                     frame.set_content_hint('\n');
                 }
                 frame
@@ -476,7 +476,7 @@ impl<'a> MultiChild<'a> {
         regions: Regions,
     ) -> SourceResult<(Frame, Option<MultiSpill<'a, 'b>>)> {
         let fragment = self.layout_full(engine, regions)?;
-        let exist_non_empty_frame = fragment.iter().any(|f| !f.is_empty());
+        let exist_non_empty_frame = fragment.iter().any(|f| !f.is_content_empty());
 
         // Extract the first frame.
         let mut frames = fragment.into_iter();

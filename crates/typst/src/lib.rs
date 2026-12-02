@@ -492,3 +492,201 @@ mod emphasis_mark_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod editor_metadata_tests {
+    use super::*;
+    use typst_layout::PagedDocument;
+    use typst_library::diag::FileResult;
+    use typst_library::foundations::{Bytes, Datetime, Duration};
+    use typst_library::layout::{Abs, Frame, FrameItem, LineMetadata, Point};
+    use typst_library::text::{Font, FontBook};
+    use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
+    use typst_utils::LazyHash;
+
+    struct FeatureWorld {
+        library: LazyHash<Library>,
+        book: LazyHash<FontBook>,
+        fonts: Vec<Font>,
+        source: Source,
+    }
+
+    impl FeatureWorld {
+        fn new(text: &str, features: Features) -> Self {
+            let library = Library::builder().with_features(features).build();
+            let fonts: Vec<Font> = typst_assets::fonts()
+                .flat_map(|data| Font::iter(Bytes::new(data)))
+                .collect();
+            let book = FontBook::from_fonts(&fonts);
+            let id = FileId::new(RootedPath::new(
+                VirtualRoot::Project,
+                VirtualPath::new("main.typ").unwrap(),
+            ));
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(book),
+                fonts,
+                source: Source::new(id, text.into()),
+            }
+        }
+    }
+
+    impl World for FeatureWorld {
+        fn library(&self) -> &LazyHash<Library> {
+            &self.library
+        }
+        fn book(&self) -> &LazyHash<FontBook> {
+            &self.book
+        }
+        fn main(&self) -> FileId {
+            self.source.id()
+        }
+        fn source(&self, id: FileId) -> FileResult<Source> {
+            if id == self.source.id() {
+                Ok(self.source.clone())
+            } else {
+                Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+            }
+        }
+        fn file(&self, id: FileId) -> FileResult<Bytes> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn font(&self, index: usize) -> Option<Font> {
+            self.fonts.get(index).cloned()
+        }
+        fn today(&self, _: Option<Duration>) -> Option<Datetime> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedLine {
+        origin: Point,
+        baseline: Abs,
+        meta: LineMetadata,
+    }
+
+    fn collect_line_metas(frame: &Frame, origin: Point, out: &mut Vec<CapturedLine>) {
+        if let Some(meta) = frame.line_meta() {
+            out.push(CapturedLine { origin, baseline: frame.baseline(), meta: *meta });
+            return;
+        }
+        for (pos, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                collect_line_metas(&group.frame, origin + *pos, out);
+            }
+        }
+    }
+
+    #[test]
+    fn editor_metadata_is_disabled_by_default() {
+        let src = r#"#set page(width: 200pt, height: 200pt, margin: 20pt)
+Hello#linebreak()#linebreak()World"#;
+        let world = FeatureWorld::new(src, Features::none());
+        let doc = compile::<PagedDocument>(&world).output.expect("compile succeeds");
+        let mut lines = Vec::new();
+        for page in doc.pages() {
+            collect_line_metas(&page.frame, Point::zero(), &mut lines);
+        }
+        assert!(lines.is_empty(), "default features must not emit line metadata");
+    }
+
+    #[test]
+    fn editor_metadata_emits_lines_blank_breaks_footnotes_and_preserves_comemo() {
+        let src = r#"#set page(width: 240pt, height: 320pt, margin: 20pt)
+#set text(size: 12pt)
+#set par(first-line-indent: (amount: 24pt, all: true))
+#[#linebreak()#parbreak()]
+#[Alpha#linebreak()#linebreak()#parbreak()]
+#align(center)[Centered#linebreak()#linebreak()]
+#[Note#footnote[#linebreak()]#footnote[First#linebreak()#linebreak()]#parbreak()]"#;
+
+        let world_off = FeatureWorld::new(src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+
+        let world_on =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+
+        assert_eq!(doc_off.pages().len(), doc_on.pages().len());
+
+        let mut lines = Vec::new();
+        collect_line_metas(&doc_on.pages()[0].frame, Point::zero(), &mut lines);
+
+        // Expect:
+        // 0: empty indented paragraph (`#linebreak()`) -> blank, x = 24pt
+        // 1: "Alpha" -> visible, has linebreak
+        // 2: trailing blank after Alpha -> blank, x = 0pt (not first line)
+        // 3: "Centered" -> visible, has linebreak
+        // 4: centered trailing blank -> blank, x near page center (120pt)
+        // 5: "Note12" -> visible
+        // 6: footnote 1 (`#linebreak()`) -> 1 line, linebreak with 0.85em font size
+        // 7: footnote 2 line 1 ("First") -> visible, has linebreak
+        // 8: footnote 2 line 2 (trailing blank) -> blank, 0.85em font size
+        assert_eq!(lines.len(), 9, "unexpected line count: {lines:#?}");
+
+        // 0: empty paragraph with first-line indent
+        assert!(!lines[0].meta.has_visible_content);
+        assert!(lines[0].baseline > Abs::zero());
+        let lb0 = lines[0].meta.linebreak.expect("empty paragraph linebreak");
+        assert!(!lb0.span.is_detached());
+        assert!((lb0.x.to_pt() - 24.0).abs() < 0.05, "lb0.x={:?}", lb0.x);
+        assert!((lb0.font_size.to_pt() - 12.0).abs() < 0.05);
+        assert_eq!(lb0.ascent, lines[1].meta.ascent);
+        assert_eq!(lb0.descent, lines[1].meta.descent);
+        assert!(lb0.ascent > Abs::zero() && lb0.descent > Abs::zero());
+
+        // 1 & 2: Alpha + trailing blank line
+        assert!(lines[1].meta.has_visible_content);
+        assert!(lines[1].meta.linebreak.is_some());
+        assert!(!lines[2].meta.has_visible_content);
+        let lb2 = lines[2].meta.linebreak.expect("trailing blank linebreak");
+        assert!((lb2.x.to_pt() - 0.0).abs() < 0.05, "lb2.x={:?}", lb2.x);
+        assert!(lines[2].origin.y > lines[1].origin.y);
+
+        // 3 & 4: Centered + centered trailing blank line
+        assert!(lines[3].meta.has_visible_content);
+        assert!(!lines[4].meta.has_visible_content);
+        let lb4 = lines[4].meta.linebreak.expect("centered blank linebreak");
+        let abs_lb4_x = (lines[4].origin.x + lb4.x).to_pt();
+        assert!(
+            (abs_lb4_x - 120.0).abs() < 0.5,
+            "centered blank caret x should sit at page center 120pt, got {abs_lb4_x}"
+        );
+
+        // 6: empty footnote -> linebreak font size is 0.85 * 12pt = 10.2pt
+        let lb6 = lines[6].meta.linebreak.expect("empty footnote linebreak");
+        assert!(
+            (lb6.font_size.to_pt() - 10.2).abs() < 0.1,
+            "empty footnote linebreak font size should be 10.2pt, got {:?}",
+            lb6.font_size
+        );
+
+        // 7 & 8: footnote with trailing newline produces 2 lines without #h(0.001pt)
+        assert!(lines[7].meta.has_visible_content);
+        assert!(!lines[8].meta.has_visible_content);
+        assert!(lines[8].origin.y > lines[7].origin.y);
+        let lb8 = lines[8].meta.linebreak.expect("footnote trailing blank");
+        assert!((lb8.font_size.to_pt() - 10.2).abs() < 0.1);
+
+        // Verify incremental comemo recompile after edit updates line metadata cleanly
+        let mut world_inc = world_on;
+        world_inc.source.replace(
+            "#set page(width: 240pt, height: 320pt, margin: 20pt)\n#set text(size: 16pt)\n#[Updated#linebreak()#linebreak()#parbreak()]",
+        );
+        let doc_inc = compile::<PagedDocument>(&world_inc)
+            .output
+            .expect("incremental compile succeeds");
+        let mut inc_lines = Vec::new();
+        collect_line_metas(&doc_inc.pages()[0].frame, Point::zero(), &mut inc_lines);
+        assert_eq!(inc_lines.len(), 2, "unexpected inc lines: {inc_lines:#?}");
+        assert!((inc_lines[0].meta.font_size.to_pt() - 16.0).abs() < 0.05);
+        assert!(!inc_lines[1].meta.has_visible_content);
+        let inc_lb = inc_lines[1].meta.linebreak.expect("inc trailing lb");
+        assert!((inc_lb.font_size.to_pt() - 16.0).abs() < 0.05);
+    }
+}

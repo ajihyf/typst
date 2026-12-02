@@ -465,7 +465,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         let nested = find_in_frames::<FootnoteElem>(&frames);
 
         // Check if there are any non-empty frames.
-        let exist_non_empty_frame = frames.iter().any(|f| !f.is_empty());
+        let exist_non_empty_frame = frames.iter().any(|f| !f.is_content_empty());
 
         // Extract the first frame.
         let mut iter = frames.into_iter();
@@ -500,7 +500,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // original frame is not relevant for that check. Therefore,
         // `regions.may_progress()` must still be checked separately for
         // migration, regardless of the presence of flow need.
-        if first.is_empty() && exist_non_empty_frame {
+        if first.is_content_empty() && exist_non_empty_frame {
             if migratable && regions.may_progress() {
                 return Err(Stop::Finish(false));
             } else if regions.may_progress() || !flow_need.is_zero() {
