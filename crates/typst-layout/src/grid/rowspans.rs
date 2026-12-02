@@ -1,3 +1,4 @@
+use typst_library::Feature;
 use typst_library::diag::SourceResult;
 use typst_library::engine::Engine;
 use typst_library::foundations::Resolve;
@@ -5,7 +6,7 @@ use typst_library::layout::grid::resolve::Repeatable;
 use typst_library::layout::{Abs, Axes, Frame, Point, Region, Regions, Size, Sizing};
 
 use super::layouter::{Row, points};
-use super::{Cell, GridLayouter, layout_cell};
+use super::{Cell, GridLayouter, attach_grid_cell_meta, layout_cell_with_meta};
 
 /// All information needed to layout a single rowspan.
 pub struct Rowspan {
@@ -148,9 +149,17 @@ impl GridLayouter<'_> {
         }
 
         // Push the layouted frames directly into the finished frames.
+        let emit_editor_meta =
+            engine.library.features.is_enabled(Feature::EditorMetadata);
         let locator = self.cell_locator(Axes::new(x, y), disambiguator);
-        let fragment =
-            layout_cell(cell, engine, locator, self.styles, pod, is_being_repeated)?;
+        let (fragment, cell_meta) = layout_cell_with_meta(
+            cell,
+            engine,
+            locator,
+            self.styles,
+            pod,
+            is_being_repeated,
+        )?;
         let (current_region, current_header_row_height) = current_region_data.unzip();
 
         // Clever trick to process finished header rows:
@@ -171,16 +180,17 @@ impl GridLayouter<'_> {
             .chain(current_header_row_height)
             .chain(std::iter::repeat(Abs::zero()));
 
-        for ((i, (finished, header_dy)), frame) in self
+        let mut frames = fragment.into_frames().into_iter();
+        for (slice_index, ((finished, header_dy), &slot_height)) in self
             .finished
             .iter_mut()
             .chain(current_region)
             .zip(finished_header_rows)
             .skip(first_region)
+            .zip(&heights)
             .enumerate()
-            .zip(fragment)
         {
-            let dy = if i == 0 {
+            let slice_dy = if slice_index == 0 {
                 // At first, we draw the rowspan starting at its expected
                 // vertical offset in the first region.
                 dy
@@ -191,8 +201,29 @@ impl GridLayouter<'_> {
                 // start at the very top of the region as usual.
                 header_dy
             };
+            let slot_size = Size::new(width, slot_height);
 
-            finished.push_frame(Point::new(dx, dy), frame);
+            if let Some(mut frame) = frames.next() {
+                if emit_editor_meta
+                    && (slice_index == 0
+                        || slot_height > Abs::zero()
+                        || !frame.is_content_empty())
+                    && let Some(meta) = cell_meta
+                {
+                    attach_grid_cell_meta(
+                        &mut frame,
+                        meta.into_metadata(slot_size, slice_index),
+                    );
+                }
+                finished.push_frame(Point::new(dx, slice_dy), frame);
+            } else if emit_editor_meta
+                && slot_height > Abs::zero()
+                && let Some(meta) = cell_meta
+            {
+                let mut cont = Frame::soft(slot_size);
+                cont.set_grid_cell_meta(meta.into_metadata(slot_size, slice_index));
+                finished.push_frame(Point::new(dx, slice_dy), cont);
+            }
         }
 
         Ok(())

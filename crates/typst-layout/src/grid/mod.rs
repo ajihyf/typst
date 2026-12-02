@@ -11,7 +11,8 @@ use typst_library::foundations::{Content, NativeElement, Packed, StyleChain};
 use typst_library::introspection::{Location, Locator, SplitLocator, Tag, TagFlags};
 use typst_library::layout::grid::resolve::Cell;
 use typst_library::layout::{
-    Fragment, FrameItem, FrameParent, GridCell, GridElem, Inherit, Point, Regions,
+    Fragment, Frame, FrameItem, FrameParent, GridCell, GridCellKind, GridCellMetadata,
+    GridElem, GroupItem, Inherit, Point, Regions, Size,
 };
 use typst_library::model::{TableCell, TableElem};
 
@@ -20,6 +21,58 @@ use self::lines::{
     LineSegment, generate_line_segments, hline_stroke_at_column, vline_stroke_at_row,
 };
 use self::rowspans::{Rowspan, UnbreakableRowGroup};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CellTagMeta {
+    pub(super) kind: GridCellKind,
+    pub(super) location: Location,
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) colspan: usize,
+    pub(super) rowspan: usize,
+    pub(super) is_repeated: bool,
+}
+
+impl CellTagMeta {
+    pub(super) fn into_metadata(
+        self,
+        size: Size,
+        slice_index: usize,
+    ) -> GridCellMetadata {
+        GridCellMetadata {
+            kind: self.kind,
+            location: Some(self.location),
+            size,
+            x: self.x,
+            y: self.y,
+            colspan: self.colspan,
+            rowspan: self.rowspan,
+            is_repeated: self.is_repeated,
+            slice_index,
+        }
+    }
+}
+
+/// Attach [`GridCellMetadata`] to a laid-out cell frame without mutating any
+/// hard frame's coordinate system or clobbering existing frame metadata.
+pub(super) fn attach_grid_cell_meta(frame: &mut Frame, meta: GridCellMetadata) {
+    if frame.kind().is_soft()
+        && frame.content_hint() == '\0'
+        && frame.line_meta().is_none()
+        && frame.grid_cell_meta().is_none()
+    {
+        frame.set_grid_cell_meta(meta);
+    } else {
+        let mut wrapper = Frame::soft(meta.size);
+        if frame.has_baseline() {
+            wrapper.set_baseline(frame.baseline());
+        }
+        wrapper
+            .push(Point::zero(), FrameItem::Group(GroupItem::new(std::mem::take(frame))));
+        wrapper.set_grid_cell_meta(meta);
+        *frame = wrapper;
+    }
+}
 
 /// Layout the cell into the given regions.
 ///
@@ -35,20 +88,60 @@ pub fn layout_cell(
     regions: Regions,
     is_repeated: bool,
 ) -> SourceResult<Fragment> {
+    layout_cell_with_meta(cell, engine, locator, styles, regions, is_repeated)
+        .map(|(fragment, _)| fragment)
+}
+
+/// Layout the cell into the given regions, also returning its resolved tag
+/// metadata for [`GridCellMetadata`] emission.
+pub(super) fn layout_cell_with_meta(
+    cell: &Cell,
+    engine: &mut Engine,
+    locator: Locator,
+    styles: StyleChain,
+    regions: Regions,
+    is_repeated: bool,
+) -> SourceResult<(Fragment, Option<CellTagMeta>)> {
     // HACK: manually generate tags for table and grid cells. Ideally table and
     // grid cells could just be marked as locatable, but the tags are somehow
     // considered significant for layouting. This hack together with a check in
     // the grid layouter makes the test suite pass.
     let mut locator = locator.split();
     let mut tags = None;
+    let mut cell_meta = None;
+    let default_styles = StyleChain::default();
     if let Some(table_cell) = cell.body.to_packed::<TableCell>() {
         let mut table_cell = table_cell.clone();
         table_cell.is_repeated.set(is_repeated);
-        tags = Some(generate_tags(table_cell, &mut locator, engine));
+        let x = table_cell.x.get(default_styles).custom().unwrap_or(0);
+        let y = table_cell.y.get(default_styles).custom().unwrap_or(0);
+        let (elem, loc, key) = generate_tags(table_cell, &mut locator, engine);
+        cell_meta = Some(CellTagMeta {
+            kind: GridCellKind::Table,
+            location: loc,
+            x,
+            y,
+            colspan: cell.colspan.get(),
+            rowspan: cell.rowspan.get(),
+            is_repeated,
+        });
+        tags = Some((elem, loc, key));
     } else if let Some(grid_cell) = cell.body.to_packed::<GridCell>() {
         let mut grid_cell = grid_cell.clone();
         grid_cell.is_repeated.set(is_repeated);
-        tags = Some(generate_tags(grid_cell, &mut locator, engine));
+        let x = grid_cell.x.get(default_styles).custom().unwrap_or(0);
+        let y = grid_cell.y.get(default_styles).custom().unwrap_or(0);
+        let (elem, loc, key) = generate_tags(grid_cell, &mut locator, engine);
+        cell_meta = Some(CellTagMeta {
+            kind: GridCellKind::Grid,
+            location: loc,
+            x,
+            y,
+            colspan: cell.colspan.get(),
+            rowspan: cell.rowspan.get(),
+            is_repeated,
+        });
+        tags = Some((elem, loc, key));
     }
 
     let locator = locator.next(&cell.body.span());
@@ -81,7 +174,7 @@ pub fn layout_cell(
         }
     }
 
-    Ok(Fragment::frames(frames))
+    Ok((Fragment::frames(frames), cell_meta))
 }
 
 fn generate_tags<T: NativeElement>(

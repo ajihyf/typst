@@ -778,4 +778,370 @@ Hello#linebreak()#linebreak()World"#;
         });
         assert!(parent.is_content_empty());
     }
+
+    #[derive(Debug)]
+    struct CapturedGridCell {
+        page: usize,
+        origin: Point,
+        meta: typst_library::layout::GridCellMetadata,
+    }
+
+    fn collect_grid_cell_metas(
+        page: usize,
+        frame: &Frame,
+        origin: Point,
+        out: &mut Vec<CapturedGridCell>,
+    ) {
+        if let Some(meta) = frame.grid_cell_meta() {
+            out.push(CapturedGridCell { page, origin, meta: *meta });
+        }
+        for (pos, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                collect_grid_cell_metas(page, &group.frame, origin + *pos, out);
+            }
+        }
+    }
+
+    fn flatten_visual_signature(frame: &Frame, origin: Point, out: &mut Vec<String>) {
+        for (pos, item) in frame.items() {
+            let p = origin + *pos;
+            match item {
+                FrameItem::Group(group) => {
+                    flatten_visual_signature(&group.frame, p, out);
+                }
+                FrameItem::Text(text) => {
+                    out.push(format!(
+                        "T({:.3},{:.3},{:?},{:.3})",
+                        p.x.to_pt(),
+                        p.y.to_pt(),
+                        text.text,
+                        text.size.to_pt(),
+                    ));
+                }
+                FrameItem::Shape(shape, _) => {
+                    out.push(format!(
+                        "S({:.3},{:.3},{:?})",
+                        p.x.to_pt(),
+                        p.y.to_pt(),
+                        shape.geometry,
+                    ));
+                }
+                FrameItem::Image(_, size, _) => {
+                    out.push(format!(
+                        "I({:.3},{:.3},{:.3}x{:.3})",
+                        p.x.to_pt(),
+                        p.y.to_pt(),
+                        size.x.to_pt(),
+                        size.y.to_pt(),
+                    ));
+                }
+                FrameItem::Link(_, size) => {
+                    out.push(format!(
+                        "L({:.3},{:.3},{:.3}x{:.3})",
+                        p.x.to_pt(),
+                        p.y.to_pt(),
+                        size.x.to_pt(),
+                        size.y.to_pt(),
+                    ));
+                }
+                FrameItem::Tag(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn editor_metadata_emits_exact_grid_cell_bounds_and_visual_parity() {
+        use typst_library::layout::GridCellKind;
+
+        let src = r#"#set page(width: 260pt, height: 260pt, margin: 20pt)
+#set text(size: 10pt)
+#table(
+  columns: (80pt, 60pt, 60pt),
+  rows: (20pt, 25pt, 30pt),
+  column-gutter: 5pt,
+  row-gutter: 4pt,
+  table.cell(colspan: 2, rowspan: 2)[Merged],
+  table.cell[],
+  table.cell[#linebreak()],
+  table.cell[L],
+  table.cell[M],
+  table.cell[R],
+)
+#grid(
+  columns: (50pt, 50pt),
+  rows: (15pt,),
+  [G0], [],
+)"#;
+
+        let world_off = FeatureWorld::new(src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+
+        let mut off_cells = Vec::new();
+        for (i, page) in doc_off.pages().iter().enumerate() {
+            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut off_cells);
+        }
+        assert!(off_cells.is_empty(), "default features must not emit GridCellMetadata");
+
+        let world_on =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+
+        assert_eq!(doc_off.pages().len(), doc_on.pages().len());
+        let mut sig_off = Vec::new();
+        let mut sig_on = Vec::new();
+        flatten_visual_signature(&doc_off.pages()[0].frame, Point::zero(), &mut sig_off);
+        flatten_visual_signature(&doc_on.pages()[0].frame, Point::zero(), &mut sig_on);
+        assert_eq!(sig_on, sig_off, "GridCellMetadata must have zero visual impact");
+
+        let mut cells = Vec::new();
+        collect_grid_cell_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut cells);
+        let table_cells: Vec<_> =
+            cells.iter().filter(|c| c.meta.kind == GridCellKind::Table).collect();
+        let grid_cells: Vec<_> =
+            cells.iter().filter(|c| c.meta.kind == GridCellKind::Grid).collect();
+        assert_eq!(table_cells.len(), 6, "unexpected table cells: {table_cells:#?}");
+        assert_eq!(grid_cells.len(), 2, "unexpected grid cells: {grid_cells:#?}");
+
+        let find_table = |x: usize, y: usize| {
+            table_cells
+                .iter()
+                .find(|c| c.meta.x == x && c.meta.y == y)
+                .copied()
+                .expect("expected table cell")
+        };
+
+        // Merged cell spans cols 0..2 (80 + 5 + 60 = 145pt) and rows 0..2 (20 + 4 + 25 = 49pt).
+        let merged = find_table(0, 0);
+        assert_eq!(merged.meta.colspan, 2);
+        assert_eq!(merged.meta.rowspan, 2);
+        assert!((merged.origin.x.to_pt() - 20.0).abs() < 0.05);
+        assert!((merged.origin.y.to_pt() - 20.0).abs() < 0.05);
+        assert!((merged.meta.size.x.to_pt() - 145.0).abs() < 0.05);
+        assert!((merged.meta.size.y.to_pt() - 49.0).abs() < 0.05);
+
+        // Completely empty cell at (2, 0) keeps exact 60x20 bounds without any strut.
+        let empty = find_table(2, 0);
+        assert!((empty.origin.x.to_pt() - 170.0).abs() < 0.05);
+        assert!((empty.origin.y.to_pt() - 20.0).abs() < 0.05);
+        assert!((empty.meta.size.x.to_pt() - 60.0).abs() < 0.05);
+        assert!((empty.meta.size.y.to_pt() - 20.0).abs() < 0.05);
+
+        // Blank-linebreak cell at (2, 1) keeps exact 60x25 bounds.
+        let blank_lb = find_table(2, 1);
+        assert!((blank_lb.origin.x.to_pt() - 170.0).abs() < 0.05);
+        assert!((blank_lb.origin.y.to_pt() - 44.0).abs() < 0.05);
+        assert!((blank_lb.meta.size.x.to_pt() - 60.0).abs() < 0.05);
+        assert!((blank_lb.meta.size.y.to_pt() - 25.0).abs() < 0.05);
+
+        // Bottom row cells at y=2: x=20..100, 105..165, 170..230, y=73..103.
+        let r2c0 = find_table(0, 2);
+        assert!((r2c0.origin.x.to_pt() - 20.0).abs() < 0.05);
+        assert!((r2c0.origin.y.to_pt() - 73.0).abs() < 0.05);
+        assert!((r2c0.meta.size.x.to_pt() - 80.0).abs() < 0.05);
+        assert!((r2c0.meta.size.y.to_pt() - 30.0).abs() < 0.05);
+
+        // Grid cells also report exact bounds (including empty cell).
+        assert!((grid_cells[1].meta.size.x.to_pt() - 50.0).abs() < 0.05);
+        assert!((grid_cells[1].meta.size.y.to_pt() - 15.0).abs() < 0.05);
+
+        // Incremental comemo recompile keeps GridCellMetadata accurate.
+        let mut world_inc = world_on;
+        world_inc.source.replace(
+            "#set page(width: 260pt, height: 260pt, margin: 20pt)\n#table(columns: (90pt, 70pt), rows: (22pt,), [], [X])",
+        );
+        let doc_inc = compile::<PagedDocument>(&world_inc)
+            .output
+            .expect("inc compile succeeds");
+        let mut inc_cells = Vec::new();
+        collect_grid_cell_metas(
+            0,
+            &doc_inc.pages()[0].frame,
+            Point::zero(),
+            &mut inc_cells,
+        );
+        assert_eq!(inc_cells.len(), 2);
+        assert!((inc_cells[0].meta.size.x.to_pt() - 90.0).abs() < 0.05);
+        assert!((inc_cells[0].meta.size.y.to_pt() - 22.0).abs() < 0.05);
+        assert!((inc_cells[1].origin.x.to_pt() - 110.0).abs() < 0.05);
+        assert!((inc_cells[1].meta.size.x.to_pt() - 70.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn editor_metadata_emits_multipage_split_row_and_rowspan_continuation_slices() {
+        use typst_library::layout::GridCellKind;
+
+        let long_lines =
+            (1..=30).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\\ ");
+        let src = format!(
+            r#"#set page(width: 260pt, height: 180pt, margin: 20pt)
+#set text(size: 10pt)
+#table(
+  columns: (60pt, 140pt),
+  table.header(
+    table.cell[H0],
+    table.cell[H1],
+  ),
+  table.cell[],
+  table.cell[{long_lines}],
+  table.cell(rowspan: 2)[Span],
+  table.cell[R2],
+  table.cell[R3],
+)"#
+        );
+
+        let world_off = FeatureWorld::new(&src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+        let world_on =
+            FeatureWorld::new(&src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+
+        assert_eq!(doc_off.pages().len(), doc_on.pages().len());
+        assert!(doc_on.pages().len() >= 2, "expected multi-page table");
+        for (p_off, p_on) in doc_off.pages().iter().zip(doc_on.pages().iter()) {
+            let mut sig_off = Vec::new();
+            let mut sig_on = Vec::new();
+            flatten_visual_signature(&p_off.frame, Point::zero(), &mut sig_off);
+            flatten_visual_signature(&p_on.frame, Point::zero(), &mut sig_on);
+            assert_eq!(sig_on, sig_off, "multipage visual parity mismatch");
+        }
+
+        let mut cells = Vec::new();
+        for (i, page) in doc_on.pages().iter().enumerate() {
+            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut cells);
+        }
+
+        // Empty sibling cell (0, 1) in split body row must emit slices on page 0 and page 1
+        // sharing the exact same Location and matching the tall sibling (1, 1) heights.
+        let empty_slices: Vec<_> = cells
+            .iter()
+            .filter(|c| {
+                c.meta.kind == GridCellKind::Table && c.meta.x == 0 && c.meta.y == 1
+            })
+            .collect();
+        let tall_slices: Vec<_> = cells
+            .iter()
+            .filter(|c| {
+                c.meta.kind == GridCellKind::Table && c.meta.x == 1 && c.meta.y == 1
+            })
+            .collect();
+        assert_eq!(empty_slices.len(), tall_slices.len());
+        assert!(empty_slices.len() >= 2);
+        let shared_loc = empty_slices[0].meta.location.expect("cell location");
+        for (idx, (empty_s, tall_s)) in
+            empty_slices.iter().zip(tall_slices.iter()).enumerate()
+        {
+            assert_eq!(empty_s.page, tall_s.page);
+            assert_eq!(empty_s.meta.slice_index, idx);
+            assert_eq!(empty_s.meta.location, Some(shared_loc));
+            assert!((empty_s.origin.x.to_pt() - 20.0).abs() < 0.05);
+            assert!((empty_s.meta.size.x.to_pt() - 60.0).abs() < 0.05);
+            assert!((empty_s.origin.y.to_pt() - tall_s.origin.y.to_pt()).abs() < 0.05);
+            assert!(
+                (empty_s.meta.size.y.to_pt() - tall_s.meta.size.y.to_pt()).abs() < 0.05
+            );
+        }
+
+        // Repeated header cells on page 1 have is_repeated == true and distinct location.
+        let hdr_p0 = cells
+            .iter()
+            .find(|c| c.page == 0 && c.meta.x == 0 && c.meta.y == 0)
+            .expect("header p0");
+        let hdr_p1 = cells
+            .iter()
+            .find(|c| c.page == 1 && c.meta.x == 0 && c.meta.y == 0)
+            .expect("header p1");
+        assert!(!hdr_p0.meta.is_repeated);
+        assert!(hdr_p1.meta.is_repeated);
+        assert_ne!(hdr_p0.meta.location, hdr_p1.meta.location);
+
+        // Also test a short breakable rowspan cell whose spanned rows break across pages.
+        let rowspan_src = r#"#set page(width: 240pt, height: 120pt, margin: 20pt)
+#set text(size: 10pt)
+#table(
+  columns: (60pt, 120pt),
+  rows: (45pt, 45pt),
+  table.cell(rowspan: 2, breakable: true)[Short],
+  table.cell[Row A],
+  table.cell[Row B],
+)"#;
+        let rs_world = FeatureWorld::new(
+            rowspan_src,
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+        let rs_doc = compile::<PagedDocument>(&rs_world)
+            .output
+            .expect("rowspan compile succeeds");
+        assert_eq!(rs_doc.pages().len(), 2);
+        let mut rs_cells = Vec::new();
+        for (i, page) in rs_doc.pages().iter().enumerate() {
+            collect_grid_cell_metas(i, &page.frame, Point::zero(), &mut rs_cells);
+        }
+        let span_slices: Vec<_> =
+            rs_cells.iter().filter(|c| c.meta.x == 0 && c.meta.y == 0).collect();
+        assert_eq!(span_slices.len(), 2, "expected 2 rowspan slices: {span_slices:#?}");
+        assert_eq!(span_slices[0].page, 0);
+        assert_eq!(span_slices[1].page, 1);
+        assert_eq!(span_slices[0].meta.slice_index, 0);
+        assert_eq!(span_slices[1].meta.slice_index, 1);
+        assert_eq!(span_slices[0].meta.location, span_slices[1].meta.location);
+        assert!((span_slices[0].meta.size.y.to_pt() - 45.0).abs() < 0.05);
+        assert!((span_slices[1].meta.size.y.to_pt() - 45.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn editor_metadata_grid_cell_rtl_and_is_content_empty_parity() {
+        use typst_library::layout::{GridCellKind, GridCellMetadata, Size};
+
+        // RTL column positioning matches Typst's RTL cell placement.
+        let rtl_src = r#"#set page(width: 240pt, height: 160pt, margin: 20pt)
+#set text(size: 10pt, dir: rtl)
+#table(
+  columns: (60pt, 100pt),
+  rows: (24pt,),
+  table.cell[A],
+  table.cell[B],
+)"#;
+        let world_on =
+            FeatureWorld::new(rtl_src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("rtl compile succeeds");
+        let mut cells = Vec::new();
+        collect_grid_cell_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut cells);
+        assert_eq!(cells.len(), 2);
+        let c0 = cells.iter().find(|c| c.meta.x == 0).expect("rtl col 0");
+        let c1 = cells.iter().find(|c| c.meta.x == 1).expect("rtl col 1");
+        // Content area is x=20..220; RTL right-aligns the 160pt table to x=60..220:
+        // col 0 (60pt) sits at 160..220, col 1 (100pt) sits at 60..160.
+        assert!((c0.origin.x.to_pt() - 160.0).abs() < 0.05, "c0={c0:?}");
+        assert!((c0.meta.size.x.to_pt() - 60.0).abs() < 0.05);
+        assert!((c1.origin.x.to_pt() - 60.0).abs() < 0.05, "c1={c1:?}");
+        assert!((c1.meta.size.x.to_pt() - 100.0).abs() < 0.05);
+
+        // Empty GridCellMetadata wrapper frames report is_content_empty() == true.
+        let mut empty_cell = Frame::soft(Size::new(Abs::pt(50.0), Abs::pt(20.0)));
+        empty_cell.set_grid_cell_meta(GridCellMetadata {
+            kind: GridCellKind::Table,
+            location: None,
+            size: Size::new(Abs::pt(50.0), Abs::pt(20.0)),
+            x: 0,
+            y: 0,
+            colspan: 1,
+            rowspan: 1,
+            is_repeated: false,
+            slice_index: 1,
+        });
+        let mut parent = Frame::soft(Size::new(Abs::pt(50.0), Abs::pt(20.0)));
+        parent.push_frame(Point::zero(), empty_cell);
+        assert!(!parent.is_empty());
+        assert!(parent.is_content_empty());
+    }
 }

@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 
 use rustc_hash::FxHashMap;
+use typst_library::Feature;
 use typst_library::diag::{SourceResult, bail};
 use typst_library::engine::Engine;
 use typst_library::foundations::{Resolve, StyleChain};
@@ -19,8 +20,9 @@ use typst_syntax::Span;
 use typst_utils::Numeric;
 
 use super::{
-    LineSegment, Rowspan, UnbreakableRowGroup, generate_line_segments,
-    hline_stroke_at_column, layout_cell, vline_stroke_at_row,
+    LineSegment, Rowspan, UnbreakableRowGroup, attach_grid_cell_meta,
+    generate_line_segments, hline_stroke_at_column, layout_cell, layout_cell_with_meta,
+    vline_stroke_at_row,
 };
 
 /// Performs grid layout.
@@ -1335,11 +1337,26 @@ impl<'a> GridLayouter<'a> {
             )?
             .into_frames();
 
-            // HACK: Also consider frames empty if they only contain tags. Table
+            // HACK: Also consider frames empty if they only contain tags (or
+            // non-visual editor-metadata wrappers containing only tags). Table
             // and grid cells need to be locatable for pdf accessibility, but
             // the introspection tags interfere with the layouting.
             fn is_empty_frame(frame: &Frame) -> bool {
-                frame.items().all(|(_, item)| matches!(item, FrameItem::Tag(_)))
+                frame.items().all(|(_, item)| match item {
+                    FrameItem::Tag(_) => true,
+                    FrameItem::Group(group)
+                        if group.label.is_none()
+                            && group.frame.content_hint() == '\0'
+                            && group.frame.has_editor_meta()
+                            && (group.frame.kind().is_soft()
+                                || group.clip.is_some()
+                                || !group.transform.is_identity()
+                                || group.parent.is_some()) =>
+                    {
+                        is_empty_frame(&group.frame)
+                    }
+                    _ => false,
+                })
             }
 
             // Skip the first region if one cell in it is empty. Then,
@@ -1479,6 +1496,8 @@ impl<'a> GridLayouter<'a> {
             bail!(self.span, "cannot create grid with infinite height");
         }
 
+        let emit_editor_meta =
+            engine.library.features.is_enabled(Feature::EditorMetadata);
         let mut output = Frame::soft(Size::new(self.width, height));
         let mut offset = Point::zero();
 
@@ -1498,15 +1517,18 @@ impl<'a> GridLayouter<'a> {
                         pod.full = self.regions.full;
                     }
                     let locator = self.cell_locator(Axes::new(x, y), disambiguator);
-                    let frame = layout_cell(
+                    let (fragment, cell_meta) = layout_cell_with_meta(
                         cell,
                         engine,
                         locator,
                         self.styles,
                         pod,
                         self.row_state.is_being_repeated,
-                    )?
-                    .into_frame();
+                    )?;
+                    let mut frame = fragment.into_frame();
+                    if emit_editor_meta && let Some(meta) = cell_meta {
+                        attach_grid_cell_meta(&mut frame, meta.into_metadata(size, 0));
+                    }
                     let mut pos = offset;
                     if self.is_rtl {
                         // In RTL cells expand to the left, thus the position
@@ -1531,6 +1553,9 @@ impl<'a> GridLayouter<'a> {
         heights: &[Abs],
         y: usize,
     ) -> SourceResult<Fragment> {
+        let emit_editor_meta =
+            engine.library.features.is_enabled(Feature::EditorMetadata);
+
         // Prepare frames.
         let mut outputs: Vec<_> = heights
             .iter()
@@ -1554,7 +1579,7 @@ impl<'a> GridLayouter<'a> {
 
                     // Push the layouted frames into the individual output frames.
                     let locator = self.cell_locator(Axes::new(x, y), disambiguator);
-                    let fragment = layout_cell(
+                    let (fragment, cell_meta) = layout_cell_with_meta(
                         cell,
                         engine,
                         locator,
@@ -1562,15 +1587,40 @@ impl<'a> GridLayouter<'a> {
                         pod,
                         self.row_state.is_being_repeated,
                     )?;
-                    for (output, frame) in outputs.iter_mut().zip(fragment) {
-                        let mut pos = offset;
-                        if self.is_rtl {
-                            // In RTL cells expand to the left, thus the
-                            // position must additionally be offset by the
-                            // cell's width.
-                            pos.x = self.width - (offset.x + width);
+                    let mut frames = fragment.into_frames().into_iter();
+                    let mut pos = offset;
+                    if self.is_rtl {
+                        // In RTL cells expand to the left, thus the position
+                        // must additionally be offset by the cell's width.
+                        pos.x = self.width - (offset.x + width);
+                    }
+                    for (slice_index, (output, &slot_height)) in
+                        outputs.iter_mut().zip(heights).enumerate()
+                    {
+                        let slot_size = Size::new(width, slot_height);
+                        if let Some(mut frame) = frames.next() {
+                            if emit_editor_meta
+                                && (slice_index == 0
+                                    || slot_height > Abs::zero()
+                                    || !frame.is_content_empty())
+                                && let Some(meta) = cell_meta
+                            {
+                                attach_grid_cell_meta(
+                                    &mut frame,
+                                    meta.into_metadata(slot_size, slice_index),
+                                );
+                            }
+                            output.push_frame(pos, frame);
+                        } else if emit_editor_meta
+                            && slot_height > Abs::zero()
+                            && let Some(meta) = cell_meta
+                        {
+                            let mut cont = Frame::soft(slot_size);
+                            cont.set_grid_cell_meta(
+                                meta.into_metadata(slot_size, slice_index),
+                            );
+                            output.push_frame(pos, cont);
                         }
-                        output.push_frame(pos, frame);
                     }
                 }
             }

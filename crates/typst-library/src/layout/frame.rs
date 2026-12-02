@@ -29,14 +29,62 @@ pub struct Frame {
     ///
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
-    /// Whether this frame or any descendant frame carries [`LineMetadata`].
+    /// Whether this frame or any descendant frame carries editor metadata
+    /// ([`LineMetadata`] or [`GridCellMetadata`]).
     ///
     /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
     /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
     has_editor_meta: bool,
-    /// Optional non-visual visual-line layout metadata emitted when
+    /// Optional non-visual layout metadata emitted when
     /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
-    line_meta: Option<Arc<LineMetadata>>,
+    editor_meta: Option<Arc<FrameEditorMeta>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FrameEditorMeta {
+    Line(LineMetadata),
+    GridCell(GridCellMetadata),
+}
+
+/// The kind of grid cell described by [`GridCellMetadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GridCellKind {
+    /// A cell belonging to a [`TableElem`](crate::model::TableElem).
+    Table,
+    /// A cell belonging to a [`GridElem`](crate::layout::GridElem).
+    Grid,
+}
+
+/// Non-visual metadata describing a laid-out grid or table cell slice,
+/// attached to the cell's [`Frame`] when
+/// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GridCellMetadata {
+    /// Whether this cell belongs to a table or a generic grid.
+    pub kind: GridCellKind,
+    /// The introspectable location of the cell element (`TableCell` or
+    /// `GridCell`), shared across all cross-region slices of the same cell
+    /// placement.
+    pub location: Option<Location>,
+    /// The exact laid-out slot size of this cell slice in the grid, spanning
+    /// its resolved column width (`colspan`) and resolved row height(s) in
+    /// this region.
+    pub size: Size,
+    /// Logical column index of the cell's origin in the resolved grid (without
+    /// gutter tracks).
+    pub x: usize,
+    /// Logical row index of the cell's origin in the resolved grid (without
+    /// gutter tracks).
+    pub y: usize,
+    /// Logical column span of the cell.
+    pub colspan: usize,
+    /// Logical row span of the cell.
+    pub rowspan: usize,
+    /// Whether this cell placement belongs to a repeated header or footer.
+    pub is_repeated: bool,
+    /// Zero-based region slice index of this cell (`0` for its first region;
+    /// `>= 1` for continuation slices across region breaks).
+    pub slice_index: usize,
 }
 
 /// Non-visual metadata describing a laid-out visual line, attached to the
@@ -94,7 +142,7 @@ impl Frame {
             content_hint: '\0',
             kind,
             has_editor_meta: false,
-            line_meta: None,
+            editor_meta: None,
         }
     }
 
@@ -126,13 +174,35 @@ impl Frame {
 
     /// Optional non-visual visual-line layout metadata, if retained.
     pub fn line_meta(&self) -> Option<&LineMetadata> {
-        self.line_meta.as_deref()
+        match self.editor_meta.as_deref() {
+            Some(FrameEditorMeta::Line(meta)) => Some(meta),
+            _ => None,
+        }
     }
 
     /// Attach non-visual visual-line layout metadata to this frame.
     pub fn set_line_meta(&mut self, meta: LineMetadata) {
         self.has_editor_meta = true;
-        self.line_meta = Some(Arc::new(meta));
+        self.editor_meta = Some(Arc::new(FrameEditorMeta::Line(meta)));
+    }
+
+    /// Optional non-visual grid/table cell layout metadata, if retained.
+    pub fn grid_cell_meta(&self) -> Option<&GridCellMetadata> {
+        match self.editor_meta.as_deref() {
+            Some(FrameEditorMeta::GridCell(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Attach non-visual grid/table cell layout metadata to this frame.
+    pub fn set_grid_cell_meta(&mut self, meta: GridCellMetadata) {
+        self.has_editor_meta = true;
+        self.editor_meta = Some(Arc::new(FrameEditorMeta::GridCell(meta)));
+    }
+
+    /// Whether this frame or any descendant frame carries editor metadata.
+    pub fn has_editor_meta(&self) -> bool {
+        self.has_editor_meta
     }
 
     /// Sets the frame's hardness.
@@ -156,9 +226,9 @@ impl Frame {
         self.items.is_empty()
     }
 
-    /// Whether this frame is empty of real items, ignoring soft line-frame
-    /// wrappers (and clip/transform/parent wrappers around them) retained
-    /// solely for [`LineMetadata`].
+    /// Whether this frame is empty of real items, ignoring soft wrappers
+    /// (and clip/transform/parent wrappers around them) retained solely for
+    /// [`LineMetadata`] or [`GridCellMetadata`].
     ///
     /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
     /// disabled, `has_editor_meta` is always `false`, so this reduces to an
@@ -169,24 +239,7 @@ impl Frame {
 
     fn is_editor_meta_only(&self) -> bool {
         !self.items.is_empty()
-            && self.items.iter().all(|(_, item)| match item {
-                FrameItem::Group(group)
-                    if group.label.is_none()
-                        && group.frame.content_hint == '\0'
-                        && group.frame.has_editor_meta =>
-                {
-                    let is_modifier_group = group.clip.is_some()
-                        || !group.transform.is_identity()
-                        || group.parent.is_some();
-                    if is_modifier_group || group.frame.kind().is_soft() {
-                        (group.frame.line_meta.is_some() && group.frame.is_empty())
-                            || group.frame.is_editor_meta_only()
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            })
+            && self.items.iter().all(|(_, item)| item.is_editor_meta_only())
     }
 
     /// The size of the frame.
@@ -348,7 +401,7 @@ impl Frame {
 
     /// Filters out items in the frame in-place.
     pub fn retain(&mut self, mut filter: impl FnMut(&mut FrameItem) -> bool) {
-        let mut any_meta = self.line_meta.is_some();
+        let mut any_meta = self.editor_meta.is_some();
         Arc::make_mut(&mut self.items).retain_mut(|(_, item)| {
             let keep = filter(item);
             if keep && item.has_editor_meta() {
@@ -364,7 +417,7 @@ impl Frame {
         let c = frame.content_hint == '\0';
         // We do not inline big frames, hard frames, or frames carrying layout
         // metadata.
-        c && frame.line_meta.is_none()
+        c && frame.editor_meta.is_none()
             && frame.kind().is_soft()
             && (self.items.is_empty() || frame.items.len() <= 5)
     }
@@ -428,7 +481,7 @@ impl Frame {
             self.items = Arc::new(LazyHash::new(vec![]));
         }
         self.has_editor_meta = false;
-        self.line_meta = None;
+        self.editor_meta = None;
     }
 
     /// Adjust the frame's size, translate the original content by an offset
@@ -451,8 +504,9 @@ impl Frame {
             if let Some(baseline) = &mut self.baseline {
                 *baseline += offset.y;
             }
-            if let Some(meta) = &mut self.line_meta
-                && let Some(lb) = &mut Arc::make_mut(meta).linebreak
+            if let Some(meta) = &mut self.editor_meta
+                && let FrameEditorMeta::Line(line) = Arc::make_mut(meta)
+                && let Some(lb) = &mut line.linebreak
             {
                 lb.x += offset.x;
             }
@@ -465,8 +519,9 @@ impl Frame {
     /// Move the contents of the frame without changing the baseline.
     pub fn translate_visual(&mut self, offset: Point) {
         if !offset.is_zero() {
-            if let Some(meta) = &mut self.line_meta
-                && let Some(lb) = &mut Arc::make_mut(meta).linebreak
+            if let Some(meta) = &mut self.editor_meta
+                && let FrameEditorMeta::Line(line) = Arc::make_mut(meta)
+                && let Some(lb) = &mut line.linebreak
             {
                 lb.x += offset.x;
             }
@@ -479,7 +534,7 @@ impl Frame {
     /// Hide all content in the frame, but keep metadata.
     pub fn hide(&mut self) {
         self.has_editor_meta = false;
-        self.line_meta = None;
+        self.editor_meta = None;
         self.retain(|item| match item {
             FrameItem::Group(group) => {
                 group.frame.hide();
@@ -658,6 +713,30 @@ pub enum FrameItem {
 impl FrameItem {
     fn has_editor_meta(&self) -> bool {
         matches!(self, Self::Group(group) if group.frame.has_editor_meta)
+    }
+
+    /// Whether this item is a wrapper group retained solely for
+    /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) with no
+    /// real visual or introspectable content inside.
+    pub fn is_editor_meta_only(&self) -> bool {
+        match self {
+            Self::Group(group)
+                if group.label.is_none()
+                    && group.frame.content_hint == '\0'
+                    && group.frame.has_editor_meta =>
+            {
+                let is_modifier_group = group.clip.is_some()
+                    || !group.transform.is_identity()
+                    || group.parent.is_some();
+                if is_modifier_group || group.frame.kind().is_soft() {
+                    (group.frame.editor_meta.is_some() && group.frame.is_empty())
+                        || group.frame.is_editor_meta_only()
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 }
 
