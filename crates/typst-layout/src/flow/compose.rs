@@ -8,8 +8,9 @@ use typst_library::introspection::{
     SplitLocator, Tag,
 };
 use typst_library::layout::{
-    Abs, Axes, Dir, FixedAlignment, Fragment, Frame, FrameItem, FrameParent, Inherit,
-    OuterHAlignment, PlacementScope, Point, Region, Regions, Rel, Size,
+    Abs, Axes, Dir, FixedAlignment, FlowAreaKind, FlowAreaMetadata, Fragment, Frame,
+    FrameItem, FrameParent, GroupItem, Inherit, OuterHAlignment, PlacementScope, Point,
+    Region, Regions, Rel, Size,
 };
 use typst_library::model::{
     FootnoteElem, FootnoteEntry, LineNumberingScope, Numbering, ParLineMarker,
@@ -21,6 +22,23 @@ use typst_utils::{NonZeroExt, Numeric};
 use super::{
     Config, FlowMode, FlowResult, LineNumberConfig, PlacedChild, Stop, Work, distribute,
 };
+
+/// Attach [`FlowAreaMetadata`] to a laid-out flow area frame without
+/// clobbering existing frame editor metadata.
+fn attach_flow_area_meta(frame: &mut Frame, meta: FlowAreaMetadata) {
+    if !frame.has_direct_editor_meta() {
+        frame.set_flow_area_meta(meta);
+    } else {
+        let mut wrapper = Frame::soft(frame.size());
+        if frame.has_baseline() {
+            wrapper.set_baseline(frame.baseline());
+        }
+        wrapper
+            .push(Point::zero(), FrameItem::Group(GroupItem::new(std::mem::take(frame))));
+        wrapper.set_flow_area_meta(meta);
+        *frame = wrapper;
+    }
+}
 
 /// Composes the contents of a single page/region. A region can have multiple
 /// columns/subregions.
@@ -38,12 +56,14 @@ pub fn compose(
     config: &Config,
     locator: Locator,
     regions: Regions,
+    slice_index: usize,
 ) -> SourceResult<Frame> {
     Composer {
         engine,
         config,
         page_base: regions.base(),
         column: 0,
+        slice_index,
         page_insertions: Insertions::default(),
         column_insertions: Insertions::default(),
         work,
@@ -66,6 +86,7 @@ pub struct Composer<'a, 'b, 'x, 'y> {
     pub work: &'x mut Work<'a, 'b>,
     pub config: &'x Config<'x>,
     column: usize,
+    slice_index: usize,
     page_base: Size,
     page_insertions: Insertions<'a, 'b>,
     column_insertions: Insertions<'a, 'b>,
@@ -102,7 +123,14 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         };
         drop(checkpoint);
 
-        Ok(self.page_insertions.finalize(self.work, self.config, output))
+        Ok(self.page_insertions.finalize(
+            self.work,
+            self.config,
+            output,
+            0,
+            1,
+            self.slice_index,
+        ))
     }
 
     /// Lay out the inner contents of a container/page.
@@ -183,7 +211,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // This loop can restart column layout when requested to do so by a
         // `Stop`. This happens when there is a column-scoped float.
         let checkpoint = self.work.clone();
-        let inner = loop {
+        let mut inner = loop {
             // Shrink the available space by the space used by column
             // insertions.
             let mut pod = regions;
@@ -201,13 +229,39 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         };
         drop(checkpoint);
 
+        if self.config.emit_editor_meta
+            && (self.config.mode == FlowMode::Root || self.config.columns.count > 1)
+        {
+            let kind = if self.config.columns.count > 1 {
+                FlowAreaKind::Column
+            } else {
+                FlowAreaKind::PageBody
+            };
+            attach_flow_area_meta(
+                &mut inner,
+                FlowAreaMetadata {
+                    kind,
+                    column_index: self.column,
+                    column_count: self.config.columns.count,
+                    slice_index: self.slice_index,
+                },
+            );
+        }
+
         self.work.footnotes.extend(self.footnote_queue.drain(..));
         if let Some(spill) = self.footnote_spill.take() {
             self.work.footnote_spill = Some(spill);
         }
 
         let insertions = std::mem::take(&mut self.column_insertions);
-        let mut output = insertions.finalize(self.work, self.config, inner);
+        let mut output = insertions.finalize(
+            self.work,
+            self.config,
+            inner,
+            self.column,
+            self.config.columns.count,
+            self.slice_index,
+        );
 
         // Lay out per-column line numbers.
         if let Some(line_config) = &self.config.line_numbers {
@@ -686,7 +740,15 @@ impl<'a, 'b> Insertions<'a, 'b> {
 
     /// Produce a frame for the full region based on the `inner` frame produced
     /// by distribution or column layout.
-    fn finalize(self, work: &mut Work, config: &Config, inner: Frame) -> Frame {
+    fn finalize(
+        self,
+        work: &mut Work,
+        config: &Config,
+        inner: Frame,
+        column_index: usize,
+        column_count: usize,
+        slice_index: usize,
+    ) -> Frame {
         work.extend_skips(&self.skips);
 
         if self.top_floats.is_empty()
@@ -697,17 +759,33 @@ impl<'a, 'b> Insertions<'a, 'b> {
             return inner;
         }
 
+        let emit_flow_area = config.emit_editor_meta
+            && (config.mode == FlowMode::Root || config.columns.count > 1);
+        let mut float_slice_index = 0usize;
+
         let size = inner.size() + Size::with_y(self.height());
 
         let mut output = Frame::soft(size);
         let mut offset_top = Abs::zero();
         let mut offset_bottom = size.y - self.bottom_size;
 
-        for (placed, frame) in self.top_floats {
+        for (placed, mut frame) in self.top_floats {
             let x = placed.align_x.position(size.x - frame.width());
             let y = offset_top;
             let delta = placed.delta.zip_map(size, Rel::relative_to).to_point();
             offset_top += frame.height() + placed.clearance;
+            if emit_flow_area {
+                attach_flow_area_meta(
+                    &mut frame,
+                    FlowAreaMetadata {
+                        kind: FlowAreaKind::Float,
+                        column_index,
+                        column_count,
+                        slice_index: float_slice_index,
+                    },
+                );
+                float_slice_index += 1;
+            }
             output.push_frame(Point::new(x, y) + delta, frame);
         }
 
@@ -730,27 +808,77 @@ impl<'a, 'b> Insertions<'a, 'b> {
         // surprised and considered this strange. In LaTeX, it can be changed
         // with `\usepackage[bottom]{footmisc}`. We could also consider adding
         // configuration in the future.
-        for (placed, frame) in self.bottom_floats {
+        for (placed, mut frame) in self.bottom_floats {
             offset_bottom += placed.clearance;
             let x = placed.align_x.position(size.x - frame.width());
             let y = offset_bottom;
             let delta = placed.delta.zip_map(size, Rel::relative_to).to_point();
             offset_bottom += frame.height();
+            if emit_flow_area {
+                attach_flow_area_meta(
+                    &mut frame,
+                    FlowAreaMetadata {
+                        kind: FlowAreaKind::Float,
+                        column_index,
+                        column_count,
+                        slice_index: float_slice_index,
+                    },
+                );
+                float_slice_index += 1;
+            }
             output.push_frame(Point::new(x, y) + delta, frame);
         }
 
-        if let Some(frame) = self.footnote_separator {
-            offset_bottom += config.footnote.clearance;
-            let y = offset_bottom;
-            offset_bottom += frame.height();
-            output.push_frame(Point::with_y(y), frame);
-        }
+        if emit_flow_area
+            && (self.footnote_separator.is_some() || !self.footnotes.is_empty())
+        {
+            let mut fn_start_y: Option<Abs> = None;
+            let mut fn_items: Vec<(Abs, Frame)> =
+                Vec::with_capacity(self.footnotes.len() + 1);
+            if let Some(frame) = self.footnote_separator {
+                offset_bottom += config.footnote.clearance;
+                let y = offset_bottom;
+                fn_start_y.get_or_insert(y);
+                offset_bottom += frame.height();
+                fn_items.push((y, frame));
+            }
 
-        for frame in self.footnotes {
-            offset_bottom += config.footnote.gap;
-            let y = offset_bottom;
-            offset_bottom += frame.height();
-            output.push_frame(Point::with_y(y), frame);
+            for frame in self.footnotes {
+                offset_bottom += config.footnote.gap;
+                let y = offset_bottom;
+                fn_start_y.get_or_insert(y);
+                offset_bottom += frame.height();
+                fn_items.push((y, frame));
+            }
+
+            if let Some(y_start) = fn_start_y {
+                let area_height = (offset_bottom - y_start).max(Abs::zero());
+                let mut fn_frame = Frame::soft(Size::new(size.x, area_height));
+                for (y, frame) in fn_items {
+                    fn_frame.push_frame(Point::with_y(y - y_start), frame);
+                }
+                fn_frame.set_flow_area_meta(FlowAreaMetadata {
+                    kind: FlowAreaKind::FootnoteArea,
+                    column_index,
+                    column_count,
+                    slice_index,
+                });
+                output.push_frame(Point::with_y(y_start), fn_frame);
+            }
+        } else {
+            if let Some(frame) = self.footnote_separator {
+                offset_bottom += config.footnote.clearance;
+                let y = offset_bottom;
+                offset_bottom += frame.height();
+                output.push_frame(Point::with_y(y), frame);
+            }
+
+            for frame in self.footnotes {
+                offset_bottom += config.footnote.gap;
+                let y = offset_bottom;
+                offset_bottom += frame.height();
+                output.push_frame(Point::with_y(y), frame);
+            }
         }
 
         output

@@ -32,7 +32,8 @@ pub struct Frame {
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
     /// Whether this frame or any descendant frame carries editor metadata
-    /// ([`LineMetadata`], [`TableCellMetadata`], or [`TextRunMetadata`]).
+    /// ([`LineMetadata`], [`TableCellMetadata`], [`TextRunMetadata`], or
+    /// [`FlowAreaMetadata`]).
     ///
     /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
     /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
@@ -47,6 +48,38 @@ enum FrameEditorMeta {
     Line(LineMetadata),
     TableCell(TableCellMetadata),
     TextRun(TextRunMetadata),
+    FlowArea(FlowAreaMetadata),
+}
+
+/// The semantic kind of a flat top-level flow area on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlowAreaKind {
+    /// A single-column root page body flow.
+    PageBody,
+    /// One column of a multi-column flow (`page(columns: N)` or `columns(N)`).
+    Column,
+    /// A floating placement (`place(float: true, ...)`).
+    Float,
+    /// The footnote area (separator + footnote entries) at the bottom of a
+    /// column or page.
+    FootnoteArea,
+}
+
+/// Non-visual metadata describing a flat top-level flow area, attached to the
+/// flow area's [`Frame`] when
+/// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlowAreaMetadata {
+    /// The kind of flow area (`PageBody`, `Column`, `Float`, or `FootnoteArea`).
+    pub kind: FlowAreaKind,
+    /// Zero-based logical column index (`0` for non-column areas or the first
+    /// column).
+    pub column_index: usize,
+    /// Total number of columns in the enclosing multi-column container (`1` for
+    /// non-column or parent-scoped areas).
+    pub column_count: usize,
+    /// Zero-based region or slice index within the flow or insertion area.
+    pub slice_index: usize,
 }
 
 /// Non-visual metadata describing a laid-out table cell slice, attached to the
@@ -278,6 +311,25 @@ impl Frame {
         self.editor_meta = Some(Arc::new(FrameEditorMeta::TextRun(meta)));
     }
 
+    /// Optional non-visual flow area layout metadata, if retained.
+    pub fn flow_area_meta(&self) -> Option<&FlowAreaMetadata> {
+        match self.editor_meta.as_deref() {
+            Some(FrameEditorMeta::FlowArea(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Attach non-visual flow area layout metadata to this frame.
+    pub fn set_flow_area_meta(&mut self, meta: FlowAreaMetadata) {
+        self.has_editor_meta = true;
+        self.editor_meta = Some(Arc::new(FrameEditorMeta::FlowArea(meta)));
+    }
+
+    /// Whether this frame directly carries editor metadata in its own slot.
+    pub fn has_direct_editor_meta(&self) -> bool {
+        self.editor_meta.is_some()
+    }
+
     /// Whether this frame or any descendant frame carries editor metadata.
     pub fn has_editor_meta(&self) -> bool {
         self.has_editor_meta
@@ -306,7 +358,8 @@ impl Frame {
 
     /// Whether this frame is empty of real items, ignoring soft wrappers
     /// (and clip/transform/parent wrappers around them) retained solely for
-    /// [`LineMetadata`], [`TableCellMetadata`], or [`TextRunMetadata`].
+    /// [`LineMetadata`], [`TableCellMetadata`], [`TextRunMetadata`], or
+    /// [`FlowAreaMetadata`].
     ///
     /// When [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is
     /// disabled, `has_editor_meta` is always `false`, so this reduces to an
@@ -584,7 +637,7 @@ impl Frame {
                         lb.x += offset.x;
                     }
                 }
-                FrameEditorMeta::TableCell(_) => {}
+                FrameEditorMeta::TableCell(_) | FrameEditorMeta::FlowArea(_) => {}
                 FrameEditorMeta::TextRun(run_meta) => {
                     for cluster in &mut run_meta.clusters {
                         cluster.x += offset.x;

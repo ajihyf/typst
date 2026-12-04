@@ -500,7 +500,8 @@ mod editor_metadata_tests {
     use typst_library::diag::FileResult;
     use typst_library::foundations::{Bytes, Datetime, Duration};
     use typst_library::layout::{
-        Abs, Dir, Frame, FrameItem, LineMetadata, Point, ShapedCluster, TextRunMetadata,
+        Abs, Dir, FlowAreaKind, FlowAreaMetadata, Frame, FrameItem, LineMetadata, Point,
+        ShapedCluster, Size, TextRunMetadata,
     };
     use typst_library::text::{Font, FontBook};
     use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
@@ -1590,5 +1591,237 @@ office"#;
         assert_eq!(lines[2].meta.dir, Dir::RTL);
         assert!(!lines[2].meta.has_visible_content);
         assert_eq!(lines[3].meta.dir, Dir::RTL);
+    }
+
+    #[derive(Debug)]
+    struct CapturedFlowArea {
+        page: usize,
+        origin: Point,
+        size: Size,
+        meta: FlowAreaMetadata,
+    }
+
+    fn collect_flow_area_metas(
+        page: usize,
+        frame: &Frame,
+        origin: Point,
+        out: &mut Vec<CapturedFlowArea>,
+    ) {
+        if let Some(meta) = frame.flow_area_meta() {
+            out.push(CapturedFlowArea { page, origin, size: frame.size(), meta: *meta });
+        }
+        for (pos, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                collect_flow_area_metas(page, &group.frame, origin + *pos, out);
+            }
+        }
+    }
+
+    #[test]
+    fn editor_metadata_emits_flat_flow_areas_with_zero_visual_diff() {
+        let src = r#"#set page(width: 260pt, height: 240pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+#place(top, float: true)[#rect(width: 100%, height: 18pt, fill: gradient.linear(red, blue))[TopFloat]]
+Body paragraph#footnote[First footnote body.]
+#table(columns: (80pt, 80pt), [CellA], [CellB])
+#place(bottom, float: true)[BottomFloat]
+"#;
+
+        let world_off = FeatureWorld::new(src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+        let mut off_areas = Vec::new();
+        for (i, page) in doc_off.pages().iter().enumerate() {
+            collect_flow_area_metas(i, &page.frame, Point::zero(), &mut off_areas);
+        }
+        assert!(off_areas.is_empty(), "default features must not emit FlowAreaMetadata");
+
+        let world_on =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+        assert_eq!(doc_off.pages().len(), doc_on.pages().len());
+
+        let mut sig_off = Vec::new();
+        let mut sig_on = Vec::new();
+        flatten_visual_signature(&doc_off.pages()[0].frame, Point::zero(), &mut sig_off);
+        flatten_visual_signature(&doc_on.pages()[0].frame, Point::zero(), &mut sig_on);
+        assert_eq!(sig_on, sig_off, "FlowAreaMetadata must have zero visual impact");
+
+        let mut areas = Vec::new();
+        collect_flow_area_metas(0, &doc_on.pages()[0].frame, Point::zero(), &mut areas);
+        let kinds: Vec<FlowAreaKind> = areas.iter().map(|a| a.meta.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FlowAreaKind::Float,
+                FlowAreaKind::PageBody,
+                FlowAreaKind::Float,
+                FlowAreaKind::FootnoteArea,
+            ],
+            "unexpected single-column flow areas: {areas:#?}"
+        );
+        // Floats, body, and footnote area sit strictly top-to-bottom without overlapping.
+        assert!(areas[0].origin.y + areas[0].size.y <= areas[1].origin.y + Abs::pt(0.01));
+        assert!(areas[1].origin.y + areas[1].size.y <= areas[2].origin.y + Abs::pt(0.01));
+        assert!(areas[2].origin.y + areas[2].size.y <= areas[3].origin.y + Abs::pt(0.01));
+        // Table cells never emit FlowAreaMetadata.
+        assert_eq!(areas.len(), 4);
+    }
+
+    #[test]
+    fn editor_metadata_emits_multicolumn_parent_floats_rtl_and_embedded_columns() {
+        let src = r#"#set page(width: 300pt, height: 180pt, margin: 20pt, columns: 2)
+#set columns(gutter: 12pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+#place(top, float: true, scope: "parent")[Full Banner]
+#place(bottom, float: true, scope: "column")[Col Float]
+#for i in range(1, 22) [Paragraph #i with enough text to overflow columns and pages.#if i == 2 [#footnote[Col footnote.]]#parbreak()]
+"#;
+
+        let world_off = FeatureWorld::new(src, Features::none());
+        let doc_off = compile::<PagedDocument>(&world_off)
+            .output
+            .expect("compile off succeeds");
+        let world_on =
+            FeatureWorld::new(src, Features::from_iter([Feature::EditorMetadata]));
+        let doc_on = compile::<PagedDocument>(&world_on)
+            .output
+            .expect("compile on succeeds");
+        assert_eq!(doc_off.pages().len(), doc_on.pages().len());
+        assert!(doc_on.pages().len() >= 2, "expected multi-page two-column flow");
+
+        for (p, (poff, pon)) in
+            doc_off.pages().iter().zip(doc_on.pages().iter()).enumerate()
+        {
+            let mut sig_off = Vec::new();
+            let mut sig_on = Vec::new();
+            flatten_visual_signature(&poff.frame, Point::zero(), &mut sig_off);
+            flatten_visual_signature(&pon.frame, Point::zero(), &mut sig_on);
+            assert_eq!(sig_on, sig_off, "visual drift on page {p}");
+        }
+
+        let mut p0_areas = Vec::new();
+        collect_flow_area_metas(
+            0,
+            &doc_on.pages()[0].frame,
+            Point::zero(),
+            &mut p0_areas,
+        );
+        assert_eq!(p0_areas[0].meta.kind, FlowAreaKind::Float);
+        assert_eq!(p0_areas[0].meta.column_count, 1);
+        let p0_cols: Vec<&CapturedFlowArea> = p0_areas
+            .iter()
+            .filter(|a| a.meta.kind == FlowAreaKind::Column)
+            .collect();
+        assert_eq!(p0_cols.len(), 2, "expected 2 columns on page 1: {p0_areas:#?}");
+        assert_eq!(p0_cols[0].meta.column_index, 0);
+        assert_eq!(p0_cols[0].meta.column_count, 2);
+        assert_eq!(p0_cols[0].meta.slice_index, 0);
+        assert_eq!(p0_cols[1].meta.column_index, 1);
+        assert_eq!(p0_cols[1].meta.column_count, 2);
+        assert_eq!(p0_cols[1].meta.slice_index, 0);
+        assert!(p0_cols[0].origin.x + p0_cols[0].size.x < p0_cols[1].origin.x);
+        assert!(
+            p0_areas.iter().any(|a| a.meta.kind == FlowAreaKind::FootnoteArea),
+            "expected FootnoteArea on page 1: {p0_areas:#?}"
+        );
+        assert!(
+            p0_areas
+                .iter()
+                .any(|a| a.meta.kind == FlowAreaKind::Float && a.meta.column_count == 2),
+            "expected column-scoped float on page 1: {p0_areas:#?}"
+        );
+
+        let mut p1_areas = Vec::new();
+        collect_flow_area_metas(
+            1,
+            &doc_on.pages()[1].frame,
+            Point::zero(),
+            &mut p1_areas,
+        );
+        let p1_cols: Vec<&CapturedFlowArea> = p1_areas
+            .iter()
+            .filter(|a| a.meta.kind == FlowAreaKind::Column)
+            .collect();
+        assert_eq!(p1_cols.len(), 2);
+        assert_eq!(p1_cols[0].meta.slice_index, 1);
+        assert_eq!(p1_cols[1].meta.slice_index, 1);
+
+        // RTL two-column layout: logical column 0 is emitted first and sits visually on the right.
+        let rtl_src = r#"#set page(width: 280pt, height: 160pt, margin: 20pt, columns: 2)
+#set text(font: "Libertinus Serif", size: 10pt, dir: rtl)
+#for i in range(1, 10) [RTL line #i#parbreak()]
+"#;
+        let rtl_world =
+            FeatureWorld::new(rtl_src, Features::from_iter([Feature::EditorMetadata]));
+        let rtl_doc = compile::<PagedDocument>(&rtl_world)
+            .output
+            .expect("rtl compile succeeds");
+        let mut rtl_areas = Vec::new();
+        collect_flow_area_metas(
+            0,
+            &rtl_doc.pages()[0].frame,
+            Point::zero(),
+            &mut rtl_areas,
+        );
+        assert_eq!(rtl_areas.len(), 2);
+        assert_eq!(rtl_areas[0].meta.column_index, 0);
+        assert_eq!(rtl_areas[1].meta.column_index, 1);
+        assert!(
+            rtl_areas[0].origin.x > rtl_areas[1].origin.x,
+            "RTL logical column 0 must be visually to the right of column 1: {rtl_areas:#?}"
+        );
+
+        // Embedded `#columns(2)` inside single-column page emits Column areas and
+        // preserves empty-frame pagination parity with `Features::none()`.
+        let embedded_src = r#"#set page(width: 280pt, height: 160pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+Intro heading
+#columns(2)[#for i in range(1, 12) [Col item #i#parbreak()]]
+#columns(2)[]
+Outro paragraph
+"#;
+        let emb_off =
+            compile::<PagedDocument>(&FeatureWorld::new(embedded_src, Features::none()))
+                .output
+                .expect("embedded off succeeds");
+        let emb_on = compile::<PagedDocument>(&FeatureWorld::new(
+            embedded_src,
+            Features::from_iter([Feature::EditorMetadata]),
+        ))
+        .output
+        .expect("embedded on succeeds");
+        assert_eq!(emb_off.pages().len(), emb_on.pages().len());
+        let mut emb_areas = Vec::new();
+        for (i, page) in emb_on.pages().iter().enumerate() {
+            collect_flow_area_metas(i, &page.frame, Point::zero(), &mut emb_areas);
+        }
+        assert!(
+            emb_areas
+                .iter()
+                .any(|a| a.page == 0 && a.meta.kind == FlowAreaKind::PageBody)
+        );
+        assert!(
+            emb_areas
+                .iter()
+                .filter(|a| a.meta.kind == FlowAreaKind::Column)
+                .count()
+                >= 2
+        );
+
+        // Empty FlowAreaMetadata soft frame reports `is_content_empty() == true`.
+        let mut empty_col = Frame::soft(Size::new(Abs::pt(100.0), Abs::pt(120.0)));
+        empty_col.set_flow_area_meta(FlowAreaMetadata {
+            kind: FlowAreaKind::Column,
+            column_index: 1,
+            column_count: 2,
+            slice_index: 0,
+        });
+        let mut parent = Frame::hard(Size::new(Abs::pt(220.0), Abs::pt(120.0)));
+        parent.push_frame(Point::with_x(Abs::pt(120.0)), empty_col);
+        assert!(parent.is_content_empty());
     }
 }

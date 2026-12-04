@@ -94,6 +94,7 @@ impl Item<'_, '_> {
                 frame.size().is_zero()
                     && frame.items().all(|(_, item)| {
                         matches!(item, FrameItem::Link(_, _) | FrameItem::Tag(_))
+                            || item.is_editor_meta_only()
                     })
             }
             Self::Placed(_, placed) => !placed.float,

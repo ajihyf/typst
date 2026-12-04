@@ -28,7 +28,7 @@ use typst_library::model::{FootnoteElem, FootnoteEntry, LineNumberingScope, ParL
 use typst_library::pdf::ArtifactKind;
 use typst_library::routines::{Arenas, FragmentKind, Pair, RealizationKind};
 use typst_library::text::TextElem;
-use typst_library::{Library, World};
+use typst_library::{Feature, Library, World};
 use typst_utils::{LazyHash, NonZeroExt, Numeric, Protected};
 
 use self::block::{layout_multi_block, layout_single_block};
@@ -199,7 +199,9 @@ pub fn layout_flow<'a>(
     mode: FlowMode,
 ) -> SourceResult<Fragment> {
     // Prepare configuration that is shared across the whole flow.
-    let config = configuration(shared, regions, columns, column_gutter, mode);
+    let emit_editor_meta = engine.library.features.is_enabled(Feature::EditorMetadata);
+    let config =
+        configuration(shared, regions, columns, column_gutter, mode, emit_editor_meta);
 
     // Collect the elements into pre-processed children. These are much easier
     // to handle than the raw elements.
@@ -216,11 +218,14 @@ pub fn layout_flow<'a>(
 
     let mut work = Work::new(&children);
     let mut finished = vec![];
+    let mut slice_index = 0usize;
 
     // This loop runs once per region produced by the flow layout.
     loop {
-        let frame = compose(engine, &mut work, &config, locator.next(&()), regions)?;
+        let frame =
+            compose(engine, &mut work, &config, locator.next(&()), regions, slice_index)?;
         finished.push(frame);
+        slice_index += 1;
 
         // Terminate the loop when everything is processed, though draining the
         // backlog if necessary.
@@ -241,9 +246,11 @@ fn configuration<'x>(
     columns: NonZeroUsize,
     column_gutter: Rel<Abs>,
     mode: FlowMode,
+    emit_editor_meta: bool,
 ) -> Config<'x> {
     Config {
         mode,
+        emit_editor_meta,
         shared,
         columns: {
             let mut count = columns.get();
@@ -357,6 +364,8 @@ struct Config<'x> {
     /// Whether this is the root flow, which can host footnotes and line
     /// numbers.
     mode: FlowMode,
+    /// Whether [`Feature::EditorMetadata`] is enabled for this compilation.
+    emit_editor_meta: bool,
     /// The styles shared by the whole flow. This is used for footnotes and line
     /// numbers.
     shared: StyleChain<'x>,
