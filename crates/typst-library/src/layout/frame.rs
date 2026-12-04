@@ -325,6 +325,51 @@ impl Frame {
         self.editor_meta = Some(Arc::new(FrameEditorMeta::FlowArea(meta)));
     }
 
+    /// Whether this frame or any descendant frame carries [`FlowAreaMetadata`].
+    ///
+    /// Short-circuits in O(1) when [`Self::has_editor_meta`] is `false`.
+    pub fn contains_flow_area_meta(&self) -> bool {
+        if !self.has_editor_meta {
+            return false;
+        }
+        if self.flow_area_meta().is_some() {
+            return true;
+        }
+        self.items().any(|(_, item)| {
+            matches!(item, FrameItem::Group(group) if group.frame.contains_flow_area_meta())
+        })
+    }
+
+    /// Recursively clear [`FlowAreaMetadata`] from this frame and its
+    /// descendants without touching visual items or other editor metadata.
+    ///
+    /// Performs no copy-on-write cloning when no descendant carries
+    /// [`FlowAreaMetadata`].
+    pub fn strip_flow_area_meta(&mut self) {
+        if !self.contains_flow_area_meta() {
+            return;
+        }
+        if self.flow_area_meta().is_some() {
+            self.editor_meta = None;
+        }
+        let has_child_flow_area = self.items().any(|(_, item)| {
+            matches!(item, FrameItem::Group(group) if group.frame.contains_flow_area_meta())
+        });
+        if has_child_flow_area {
+            for (_, item) in Arc::make_mut(&mut self.items).iter_mut() {
+                if let FrameItem::Group(group) = item
+                    && group.frame.contains_flow_area_meta()
+                {
+                    group.frame.strip_flow_area_meta();
+                }
+            }
+        }
+        self.has_editor_meta = self.editor_meta.is_some()
+            || self.items().any(|(_, item)| {
+                matches!(item, FrameItem::Group(group) if group.frame.has_editor_meta())
+            });
+    }
+
     /// Whether this frame directly carries editor metadata in its own slot.
     pub fn has_direct_editor_meta(&self) -> bool {
         self.editor_meta.is_some()

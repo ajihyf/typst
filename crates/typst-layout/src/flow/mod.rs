@@ -153,7 +153,7 @@ fn layout_fragment_impl(
         styles,
     )?;
 
-    layout_flow(
+    let mut fragment = layout_flow(
         &mut engine,
         &children,
         &mut locator,
@@ -162,7 +162,22 @@ fn layout_fragment_impl(
         columns,
         column_gutter,
         kind.into(),
-    )
+    )?;
+
+    // Single-column `layout_frame` / `layout_fragment` calls host nested
+    // non-root containers (`#grid`/`#table` cells, inline `#box`, `#block`,
+    // `#place`, `page.foreground` marginals, etc.). Strip any nested `FlowArea`
+    // metadata emitted by inner `#columns(N)` so only flat top-level page/root
+    // flow areas survive.
+    if columns == NonZeroUsize::ONE
+        && library.features.is_enabled(Feature::EditorMetadata)
+    {
+        for frame in fragment.iter_mut() {
+            frame.strip_flow_area_meta();
+        }
+    }
+
+    Ok(fragment)
 }
 
 /// The mode a flow can be laid out in.

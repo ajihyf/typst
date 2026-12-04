@@ -1823,5 +1823,69 @@ Outro paragraph
         let mut parent = Frame::hard(Size::new(Abs::pt(220.0), Abs::pt(120.0)));
         parent.push_frame(Point::with_x(Abs::pt(120.0)), empty_col);
         assert!(parent.is_content_empty());
+
+        // Nested `#columns(2)` inside `#grid`, inline `#box`, `#block`, and
+        // `page.foreground` must NOT leak top-level `Column` FlowArea metadata.
+        let nested_src = r#"#set page(
+  width: 300pt,
+  height: 220pt,
+  margin: 20pt,
+  foreground: columns(2)[FgA#colbreak()FgB],
+)
+#set text(font: "Libertinus Serif", size: 10pt)
+#grid(columns: (1fr, 1fr), columns(2)[GridL1#colbreak()GridL2], [GridR])
+Inline #box(width: 90pt)[#columns(2)[BoxL#colbreak()BoxR]] end.
+#block[#columns(2)[BlkL#colbreak()BlkR]]
+"#;
+        let nested_doc = compile::<PagedDocument>(&FeatureWorld::new(
+            nested_src,
+            Features::from_iter([Feature::EditorMetadata]),
+        ))
+        .output
+        .expect("nested columns compile succeeds");
+        let mut nested_areas = Vec::new();
+        collect_flow_area_metas(
+            0,
+            &nested_doc.pages()[0].frame,
+            Point::zero(),
+            &mut nested_areas,
+        );
+        assert_eq!(
+            nested_areas.len(),
+            1,
+            "nested columns in grid/box/block/foreground must not leak FlowAreas: {nested_areas:#?}"
+        );
+        assert_eq!(nested_areas[0].meta.kind, FlowAreaKind::PageBody);
+
+        // Nested `#columns(2)` inside a multi-column page must also stay flat.
+        let nested_in_cols_src = r#"#set page(width: 300pt, height: 180pt, margin: 20pt, columns: 2)
+#set text(font: "Libertinus Serif", size: 10pt)
+#columns(2)[SubL#colbreak()SubR]
+#colbreak()
+OuterR
+"#;
+        let nested_in_cols_doc = compile::<PagedDocument>(&FeatureWorld::new(
+            nested_in_cols_src,
+            Features::from_iter([Feature::EditorMetadata]),
+        ))
+        .output
+        .expect("nested in columns compile succeeds");
+        let mut nested_in_cols_areas = Vec::new();
+        collect_flow_area_metas(
+            0,
+            &nested_in_cols_doc.pages()[0].frame,
+            Point::zero(),
+            &mut nested_in_cols_areas,
+        );
+        assert_eq!(
+            nested_in_cols_areas.len(),
+            2,
+            "columns nested inside a column must not leak extra Column FlowAreas: {nested_in_cols_areas:#?}"
+        );
+        assert!(
+            nested_in_cols_areas
+                .iter()
+                .all(|a| a.meta.kind == FlowAreaKind::Column)
+        );
     }
 }

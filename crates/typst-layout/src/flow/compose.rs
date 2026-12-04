@@ -232,6 +232,9 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         if self.config.emit_editor_meta
             && (self.config.mode == FlowMode::Root || self.config.columns.count > 1)
         {
+            if self.config.columns.count > 1 {
+                inner.strip_flow_area_meta();
+            }
             let kind = if self.config.columns.count > 1 {
                 FlowAreaKind::Column
             } else {
