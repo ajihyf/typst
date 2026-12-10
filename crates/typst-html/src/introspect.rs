@@ -92,12 +92,8 @@ impl Introspector for HtmlIntrospector {
         self.elements.query_count_before(selector, end)
     }
 
-    fn query_counter_updates(
-        &self,
-        selector: &Selector,
-        include_page: bool,
-    ) -> CounterQueryUpdates {
-        self.elements.query_counter_updates(selector, include_page, |_| None)
+    fn query_counter_updates(&self, selector: &Selector, _: bool) -> CounterQueryUpdates {
+        self.elements.query_counter_updates(selector)
     }
 
     fn label_count(&self, label: Label) -> usize {

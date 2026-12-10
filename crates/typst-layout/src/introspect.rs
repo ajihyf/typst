@@ -104,8 +104,12 @@ impl Introspector for PagedIntrospector {
         selector: &Selector,
         include_page: bool,
     ) -> CounterQueryUpdates {
-        self.elements
-            .query_counter_updates(selector, include_page, |loc| self.page(loc))
+        if include_page {
+            self.elements
+                .query_counter_updates_with_page(selector, |loc| self.page(loc))
+        } else {
+            self.elements.query_counter_updates(selector)
+        }
     }
 
     fn label_count(&self, label: Label) -> usize {

@@ -2070,7 +2070,8 @@ Delta#footnote[Chapter 2 footnote two.]
 #context metadata("ch2:" + str(counter(footnote).get().first()))
 "#;
         let ch3 = r#"= Chapter 3
-Epsilon#footnote[Chapter 3 footnote one.]
+Silent#[#set footnote(numbering: _ => "");#footnote[Unnumbered ch3 note without reset.]]
+Epsilon#footnote[Chapter 3 footnote after unnumbered.]
 #context metadata("ch3:" + str(counter(footnote).get().first()))
 "#;
 
@@ -2090,8 +2091,8 @@ Epsilon#footnote[Chapter 3 footnote one.]
         assert_eq!(doc1.pages().len(), 3);
         assert_eq!(
             query_metadata_strings(&doc1),
-            vec!["ch1:2", "ch2:2", "ch3:1"],
-            "per-page reset, unnumbered funding footnote, and ref footnote must yield exact counts"
+            vec!["ch1:2", "ch2:2", "ch3:2"],
+            "per-page reset, unnumbered funding footnote (with & without reset), and ref footnote must yield exact counts"
         );
 
         let p1_ptr_v1 = page_inner_items_ptr(&doc1.pages()[0].frame);
@@ -2125,14 +2126,47 @@ Epsilon#footnote[Chapter 3 footnote one.]
             "Chapter 3 layout_page_run must hit comemo cache when only Chapter 1 footnote body changes"
         );
 
+        // Verify every individual footnote callout and bottom entry label on all 3 pages.
         let mut p1_text = String::new();
         collect_text(&doc2.pages()[0].frame, &mut p1_text);
         assert!(
-            p1_text.contains("Edited ch1 footnote one!"),
-            "updated Chapter 1 footnote body must render: {p1_text}"
+            p1_text.contains("First body")
+                && !p1_text.contains("First body[")
+                && p1_text.contains("Alpha[1]")
+                && p1_text.contains("Beta[2]")
+                && p1_text.contains("Ref[1]")
+                && p1_text.contains("Funding note unnumbered.")
+                && p1_text.contains("[1]Edited ch1 footnote one!")
+                && p1_text.contains("[2]Original ch1 footnote two.")
+                && !p1_text.contains("[0]")
+                && !p1_text.contains("[3]"),
+            "page 1 per-footnote markers & entries mismatch: {p1_text}"
         );
-        assert!(p1_text.contains("[1]") && p1_text.contains("[2]"));
-        assert_eq!(query_metadata_strings(&doc2), vec!["ch1:2", "ch2:2", "ch3:1"]);
+
+        let mut p2_text = String::new();
+        collect_text(&doc2.pages()[1].frame, &mut p2_text);
+        assert!(
+            p2_text.contains("Gamma[1]")
+                && p2_text.contains("Delta[2]")
+                && p2_text.contains("[1]Chapter 2 footnote one.")
+                && p2_text.contains("[2]Chapter 2 footnote two.")
+                && !p2_text.contains("[3]"),
+            "page 2 per-footnote markers & entries mismatch: {p2_text}"
+        );
+
+        let mut p3_text = String::new();
+        collect_text(&doc2.pages()[2].frame, &mut p3_text);
+        assert!(
+            p3_text.contains("Silent")
+                && !p3_text.contains("Silent[")
+                && !p3_text.contains("[1]")
+                && p3_text.contains("Epsilon[2]")
+                && p3_text.contains("Unnumbered ch3 note without reset.")
+                && p3_text.contains("[2]Chapter 3 footnote after unnumbered."),
+            "page 3 unnumbered-without-reset & stepped footnote mismatch: {p3_text}"
+        );
+
+        assert_eq!(query_metadata_strings(&doc2), vec!["ch1:2", "ch2:2", "ch3:2"]);
     }
 
     #[test]
@@ -2421,5 +2455,33 @@ Again#footnote(<hfn>)
             Selector::Elem(typst_library::introspection::CounterUpdateElem::ELEM, None);
         let page_proj = doc2.introspector().query_counter_updates(&page_sel, true);
         assert!(page_proj.iter().all(|entry| entry.page.is_none()));
+    }
+
+    #[test]
+    fn paged_counter_updates_with_page_are_not_poisoned_by_custom_page_resolver() {
+        let src = r#"#set page(width: 240pt, height: 180pt, margin: 20pt)
+Page one
+#pagebreak()
+#counter(page).update(1)
+Page two
+"#;
+        let world = MultiFileWorld::new(&[("main.typ", src)], Features::none());
+        let doc = compile::<PagedDocument>(&world).output.expect("compiles");
+        let page_sel =
+            Selector::Elem(typst_library::introspection::CounterUpdateElem::ELEM, None);
+
+        // Calling `elements().query_counter_updates_with_page` with a dummy
+        // `|_| None` resolver must NOT poison subsequent `PagedIntrospector`
+        // queries for the same selector.
+        let dummy = doc
+            .introspector()
+            .elements()
+            .query_counter_updates_with_page(&page_sel, |_| None);
+        assert_eq!(dummy.len(), 1);
+        assert_eq!(dummy[0].page, None);
+
+        let real = doc.introspector().query_counter_updates(&page_sel, true);
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].page, NonZeroUsize::new(2));
     }
 }

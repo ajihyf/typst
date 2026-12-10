@@ -106,8 +106,12 @@ impl Introspector for BundleIntrospector {
         selector: &Selector,
         include_page: bool,
     ) -> CounterQueryUpdates {
-        self.elements
-            .query_counter_updates(selector, include_page, |loc| self.page(loc))
+        if include_page {
+            self.elements
+                .query_counter_updates_with_page(selector, |loc| self.page(loc))
+        } else {
+            self.elements.query_counter_updates(selector)
+        }
     }
 
     fn label_count(&self, label: Label) -> usize {
@@ -265,8 +269,7 @@ mod tests {
     use typst_layout::{Page, PagedDocument};
     use typst_library::foundations::NativeElement;
     use typst_library::introspection::{
-        Counter, CounterKey, CounterState, CounterUpdate, CounterUpdateElem, Tag,
-        TagFlags,
+        Counter, CounterKey, CounterState, CounterUpdate, Tag, TagFlags,
     };
     use typst_library::layout::{Frame, FrameItem, Point, Size};
     use typst_library::model::{DocumentInfo, FootnoteElem};
@@ -292,28 +295,71 @@ mod tests {
     }
 
     #[test]
-    fn bundle_introspector_projects_counter_updates_and_child_pages() {
+    fn bundle_introspector_projects_counter_updates_and_isolates_subdocument_pages() {
+        use comemo::Track;
+        use typst_library::foundations::BundlePath;
+        use typst_library::model::DocumentElem;
+
+        let make_doc_items =
+            |doc_loc: Location, path: &str, pages: Vec<Page>| -> Vec<Item> {
+                let vpath = VirtualPath::new(path).unwrap();
+                let mut doc_elem = DocumentElem::new(
+                    BundlePath::new(vpath.clone()).unwrap(),
+                    Content::empty(),
+                )
+                .pack();
+                doc_elem.set_location(doc_loc);
+                let flags = TagFlags { introspectable: true, tagged: false };
+                let doc = PagedDocument::new(pages.into(), DocumentInfo::default());
+                vec![
+                    Item::Tag(Tag::Start(doc_elem, flags)),
+                    Item::Document(
+                        vpath,
+                        BundleDocument::Paged(
+                            Box::new(doc),
+                            crate::PagedExtras {
+                                format: crate::PagedFormat::Pdf,
+                                anchors: Vec::new(),
+                            },
+                        ),
+                        doc_loc,
+                    ),
+                    Item::Tag(Tag::End(doc_loc, doc_loc.hash(), flags)),
+                ]
+            };
+
+        let mut doc2_page_state = CounterState::init(true);
+        doc2_page_state.step(NonZeroUsize::ONE, 6);
+
         let make_bundle = |fn_text: &str| {
             let fn_elem = FootnoteElem::with_content(
                 typst_library::text::TextElem::packed(fn_text),
             )
             .pack();
-            let page_update = Counter::new(CounterKey::Page)
+            let page_update_doc1 = Counter::new(CounterKey::Page)
                 .update(Span::detached(), CounterUpdate::Set(CounterState::init(true)));
-            let p1 = make_page_with_elems(vec![(Location::new(10), fn_elem)]);
-            let p2 = make_page_with_elems(vec![(Location::new(20), page_update)]);
-            let doc = PagedDocument::new(ecow::eco_vec![p1, p2], DocumentInfo::default());
-            let items = vec![Item::Document(
-                VirtualPath::new("doc.pdf").unwrap(),
-                BundleDocument::Paged(
-                    Box::new(doc),
-                    crate::PagedExtras {
-                        format: crate::PagedFormat::Pdf,
-                        anchors: Vec::new(),
-                    },
-                ),
+            let page_update_doc2 = Counter::new(CounterKey::Page)
+                .update(Span::detached(), CounterUpdate::Set(doc2_page_state.clone()));
+
+            // doc1: footnote on page 1, page counter update (set 1) on page 2.
+            let mut items = make_doc_items(
                 Location::new(1),
-            )];
+                "doc1.pdf",
+                vec![
+                    make_page_with_elems(vec![(Location::new(10), fn_elem)]),
+                    make_page_with_elems(vec![(Location::new(20), page_update_doc1)]),
+                ],
+            );
+            // doc2: empty pages 1-2, page counter update (set 7) on page 3.
+            items.extend(make_doc_items(
+                Location::new(2),
+                "doc2.pdf",
+                vec![
+                    make_page_with_elems(Vec::new()),
+                    make_page_with_elems(Vec::new()),
+                    make_page_with_elems(vec![(Location::new(30), page_update_doc2)]),
+                ],
+            ));
             BundleIntrospector::new(&items)
         };
 
@@ -329,10 +375,23 @@ mod tests {
         assert_eq!(*fn_u1, *fn_u2);
         assert_eq!(typst_utils::hash128(&fn_u1), typst_utils::hash128(&fn_u2));
 
-        let page_sel = CounterUpdateElem::ELEM.select();
-        let pg_u = bi1.query_counter_updates(&page_sel, true);
-        assert_eq!(pg_u.len(), 1);
-        assert_eq!(pg_u[0].page, NonZeroUsize::new(2));
-        assert_eq!(pg_u[0].update, Some(CounterUpdate::Set(CounterState::init(true))));
+        // Verify `Counter::select` produces `Selector::Within` per subdocument
+        // and `query_counter_updates(..., true)` isolates each subdocument's
+        // updates and physical page numbers.
+        let tracked = (&bi1 as &dyn Introspector).track();
+        let doc1_page_sel =
+            Counter::new(CounterKey::Page).select(tracked, Location::new(10));
+        let doc2_page_sel =
+            Counter::new(CounterKey::Page).select(tracked, Location::new(30));
+
+        let doc1_u = bi1.query_counter_updates(&doc1_page_sel, true);
+        assert_eq!(doc1_u.len(), 1);
+        assert_eq!(doc1_u[0].page, NonZeroUsize::new(2));
+        assert_eq!(doc1_u[0].update, Some(CounterUpdate::Set(CounterState::init(true))));
+
+        let doc2_u = bi1.query_counter_updates(&doc2_page_sel, true);
+        assert_eq!(doc2_u.len(), 1);
+        assert_eq!(doc2_u[0].page, NonZeroUsize::new(3));
+        assert_eq!(doc2_u[0].update, Some(CounterUpdate::Set(doc2_page_state)));
     }
 }

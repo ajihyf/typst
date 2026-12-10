@@ -205,9 +205,9 @@ pub struct ElementIntrospector<P> {
     /// subqueries. Example: Individual counter queries with `before` that
     /// all depend on a global counter query.
     queries: QueryCache,
-    /// Caches projected counter queries so repeated comemo validation checks
-    /// across cached page runs reuse both the projected vector and its lazy
-    /// hash in O(1).
+    /// Caches projected page-free counter queries so repeated comemo validation
+    /// checks across cached page runs reuse both the projected vector and its
+    /// lazy hash in O(1).
     counter_queries: CounterQueryCache,
 }
 
@@ -427,15 +427,13 @@ impl<P> ElementIntrospector<P> {
     }
 
     /// Projects all elements matching `selector` into their counter updates
-    /// (and optionally their physical pages via `page_of` when `include_page`
-    /// is true), omitting element bodies and locations.
-    pub fn query_counter_updates(
-        &self,
-        selector: &Selector,
-        include_page: bool,
-        mut page_of: impl FnMut(Location) -> Option<NonZeroUsize>,
-    ) -> CounterQueryUpdates {
-        let key = (typst_utils::hash128(selector), include_page);
+    /// without physical pages, omitting element bodies and locations.
+    ///
+    /// Cached per `selector` so repeated `comemo` validation checks across
+    /// cached page runs reuse both the projected vector and its lazy hash in
+    /// O(1).
+    pub fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates {
+        let key = typst_utils::hash128(selector);
         if let Some(output) = self.counter_queries.get(key) {
             return output;
         }
@@ -443,15 +441,33 @@ impl<P> ElementIntrospector<P> {
         let elems = self.query(selector);
         let output = elems
             .iter()
-            .map(|elem| {
-                let page =
-                    include_page.then(|| page_of(elem.location().unwrap())).flatten();
-                CounterQueryUpdate::from_elem(elem, page)
-            })
+            .map(|elem| CounterQueryUpdate::from_elem(elem, None))
             .collect::<EcoVec<_>>();
         let output = Arc::new(LazyHash::new(output));
         self.counter_queries.insert(key, output.clone());
         output
+    }
+
+    /// Projects all elements matching `selector` into their counter updates
+    /// alongside each element's physical page resolved by `page_of`.
+    ///
+    /// Intentionally uncached because `page_of` is caller-supplied; callers
+    /// invoking this with different resolvers cannot poison each other's
+    /// cached projections.
+    pub fn query_counter_updates_with_page(
+        &self,
+        selector: &Selector,
+        mut page_of: impl FnMut(Location) -> Option<NonZeroUsize>,
+    ) -> CounterQueryUpdates {
+        let elems = self.query(selector);
+        let output = elems
+            .iter()
+            .map(|elem| {
+                let page = page_of(elem.location().unwrap());
+                CounterQueryUpdate::from_elem(elem, page)
+            })
+            .collect::<EcoVec<_>>();
+        Arc::new(LazyHash::new(output))
     }
 
     /// Checks how many times a label exists.
@@ -753,16 +769,16 @@ impl Clone for QueryCache {
     }
 }
 
-/// Caches projected counter queries keyed by `(selector_hash, include_page)`.
+/// Caches projected page-free counter queries keyed by `selector_hash`.
 #[derive(Default)]
-struct CounterQueryCache(RwLock<FxHashMap<(u128, bool), CounterQueryUpdates>>);
+struct CounterQueryCache(RwLock<FxHashMap<u128, CounterQueryUpdates>>);
 
 impl CounterQueryCache {
-    fn get(&self, key: (u128, bool)) -> Option<CounterQueryUpdates> {
+    fn get(&self, key: u128) -> Option<CounterQueryUpdates> {
         self.0.read().unwrap().get(&key).cloned()
     }
 
-    fn insert(&self, key: (u128, bool), output: CounterQueryUpdates) {
+    fn insert(&self, key: u128, output: CounterQueryUpdates) {
         self.0.write().unwrap().insert(key, output);
     }
 }
