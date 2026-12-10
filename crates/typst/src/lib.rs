@@ -2029,6 +2029,21 @@ mod counter_projection_tests {
         }
     }
 
+    fn collect_footnote_area_text(frame: &Frame, out: &mut String) {
+        if frame
+            .flow_area_meta()
+            .is_some_and(|m| m.kind == typst_library::layout::FlowAreaKind::FootnoteArea)
+        {
+            collect_text(frame, out);
+            return;
+        }
+        for (_, item) in frame.items() {
+            if let FrameItem::Group(group) = item {
+                collect_footnote_area_text(&group.frame, out);
+            }
+        }
+    }
+
     fn query_metadata_strings(doc: &PagedDocument) -> Vec<String> {
         doc.introspector()
             .query(&MetadataElem::ELEM.select())
@@ -2126,7 +2141,9 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
             "Chapter 3 layout_page_run must hit comemo cache when only Chapter 1 footnote body changes"
         );
 
-        // Verify every individual footnote callout and bottom entry label on all 3 pages.
+        // Verify every individual footnote callout and exact bottom FootnoteArea
+        // entry text (proving unnumbered entries emit no stray marker prefix) on
+        // all 3 pages.
         let mut p1_text = String::new();
         collect_text(&doc2.pages()[0].frame, &mut p1_text);
         assert!(
@@ -2135,12 +2152,16 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
                 && p1_text.contains("Alpha[1]")
                 && p1_text.contains("Beta[2]")
                 && p1_text.contains("Ref[1]")
-                && p1_text.contains("Funding note unnumbered.")
-                && p1_text.contains("[1]Edited ch1 footnote one!")
-                && p1_text.contains("[2]Original ch1 footnote two.")
                 && !p1_text.contains("[0]")
                 && !p1_text.contains("[3]"),
-            "page 1 per-footnote markers & entries mismatch: {p1_text}"
+            "page 1 per-footnote markers mismatch: {p1_text}"
+        );
+        let mut p1_fn_area = String::new();
+        collect_footnote_area_text(&doc2.pages()[0].frame, &mut p1_fn_area);
+        assert_eq!(
+            p1_fn_area,
+            "Funding note unnumbered.[1]Edited ch1 footnote one![2]Original ch1 footnote two.",
+            "page 1 FootnoteArea entries must match exact labels (unnumbered funding + [1] + [2])"
         );
 
         let mut p2_text = String::new();
@@ -2148,10 +2169,14 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
         assert!(
             p2_text.contains("Gamma[1]")
                 && p2_text.contains("Delta[2]")
-                && p2_text.contains("[1]Chapter 2 footnote one.")
-                && p2_text.contains("[2]Chapter 2 footnote two.")
                 && !p2_text.contains("[3]"),
-            "page 2 per-footnote markers & entries mismatch: {p2_text}"
+            "page 2 per-footnote markers mismatch: {p2_text}"
+        );
+        let mut p2_fn_area = String::new();
+        collect_footnote_area_text(&doc2.pages()[1].frame, &mut p2_fn_area);
+        assert_eq!(
+            p2_fn_area, "[1]Chapter 2 footnote one.[2]Chapter 2 footnote two.",
+            "page 2 FootnoteArea entries must reset per page to [1] and [2]"
         );
 
         let mut p3_text = String::new();
@@ -2160,10 +2185,15 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
             p3_text.contains("Silent")
                 && !p3_text.contains("Silent[")
                 && !p3_text.contains("[1]")
-                && p3_text.contains("Epsilon[2]")
-                && p3_text.contains("Unnumbered ch3 note without reset.")
-                && p3_text.contains("[2]Chapter 3 footnote after unnumbered."),
-            "page 3 unnumbered-without-reset & stepped footnote mismatch: {p3_text}"
+                && p3_text.contains("Epsilon[2]"),
+            "page 3 unnumbered-without-reset & stepped footnote markers mismatch: {p3_text}"
+        );
+        let mut p3_fn_area = String::new();
+        collect_footnote_area_text(&doc2.pages()[2].frame, &mut p3_fn_area);
+        assert_eq!(
+            p3_fn_area,
+            "Unnumbered ch3 note without reset.[2]Chapter 3 footnote after unnumbered.",
+            "page 3 FootnoteArea entries must have no prefix on unnumbered entry and [2] on next"
         );
 
         assert_eq!(query_metadata_strings(&doc2), vec!["ch1:2", "ch2:2", "ch3:2"]);
