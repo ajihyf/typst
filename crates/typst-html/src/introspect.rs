@@ -6,8 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use typst_library::diag::StrResult;
 use typst_library::foundations::{Content, Label, Selector};
 use typst_library::introspection::{
-    DocumentPosition, ElementIntrospector, ElementIntrospectorBuilder, HtmlPosition,
-    Introspector, Location,
+    CounterQueryUpdates, DocumentPosition, ElementIntrospector,
+    ElementIntrospectorBuilder, HtmlPosition, Introspector, Location,
 };
 use typst_library::layout::{Frame, FrameItem, Point, Transform};
 use typst_library::model::{Destination, LinkElem, Numbering};
@@ -90,6 +90,14 @@ impl Introspector for HtmlIntrospector {
 
     fn query_count_before(&self, selector: &Selector, end: Location) -> usize {
         self.elements.query_count_before(selector, end)
+    }
+
+    fn query_counter_updates(
+        &self,
+        selector: &Selector,
+        include_page: bool,
+    ) -> CounterQueryUpdates {
+        self.elements.query_counter_updates(selector, include_page, |_| None)
     }
 
     fn label_count(&self, label: Label) -> usize {

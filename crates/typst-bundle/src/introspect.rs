@@ -10,8 +10,8 @@ use typst_layout::PagedIntrospector;
 use typst_library::diag::StrResult;
 use typst_library::foundations::{Content, Label, Selector};
 use typst_library::introspection::{
-    DocumentPosition, ElementIntrospector, ElementIntrospectorBuilder, Introspector,
-    Location,
+    CounterQueryUpdates, DocumentPosition, ElementIntrospector,
+    ElementIntrospectorBuilder, Introspector, Location,
 };
 use typst_library::model::{AssetElem, DocumentElem, LinkElem, Numbering};
 use typst_syntax::VirtualPath;
@@ -99,6 +99,15 @@ impl Introspector for BundleIntrospector {
 
     fn query_count_before(&self, selector: &Selector, end: Location) -> usize {
         self.elements.query_count_before(selector, end)
+    }
+
+    fn query_counter_updates(
+        &self,
+        selector: &Selector,
+        include_page: bool,
+    ) -> CounterQueryUpdates {
+        self.elements
+            .query_counter_updates(selector, include_page, |loc| self.page(loc))
     }
 
     fn label_count(&self, label: Label) -> usize {
@@ -247,5 +256,83 @@ impl BundleIntrospectorBuilder {
             }
         };
         self.subdocuments.push((path.clone(), subintrospector, loc));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use typst_layout::{Page, PagedDocument};
+    use typst_library::foundations::NativeElement;
+    use typst_library::introspection::{
+        Counter, CounterKey, CounterState, CounterUpdate, CounterUpdateElem, Tag,
+        TagFlags,
+    };
+    use typst_library::layout::{Frame, FrameItem, Point, Size};
+    use typst_library::model::{DocumentInfo, FootnoteElem};
+    use typst_syntax::Span;
+    use typst_utils::NonZeroExt;
+
+    fn make_page_with_elems(elems: Vec<(Location, Content)>) -> Page {
+        let mut frame = Frame::hard(Size::zero());
+        for (loc, mut elem) in elems {
+            elem.set_location(loc);
+            let flags = TagFlags { introspectable: true, tagged: false };
+            frame.push(Point::zero(), FrameItem::Tag(Tag::Start(elem, flags)));
+            frame.push(Point::zero(), FrameItem::Tag(Tag::End(loc, loc.hash(), flags)));
+        }
+        Page {
+            frame,
+            bleed: typst_library::layout::Sides::splat(typst_library::layout::Abs::zero()),
+            fill: typst_library::foundations::Smart::Auto,
+            numbering: None,
+            supplement: Content::empty(),
+            number: 1,
+        }
+    }
+
+    #[test]
+    fn bundle_introspector_projects_counter_updates_and_child_pages() {
+        let make_bundle = |fn_text: &str| {
+            let fn_elem = FootnoteElem::with_content(
+                typst_library::text::TextElem::packed(fn_text),
+            )
+            .pack();
+            let page_update = Counter::new(CounterKey::Page)
+                .update(Span::detached(), CounterUpdate::Set(CounterState::init(true)));
+            let p1 = make_page_with_elems(vec![(Location::new(10), fn_elem)]);
+            let p2 = make_page_with_elems(vec![(Location::new(20), page_update)]);
+            let doc = PagedDocument::new(ecow::eco_vec![p1, p2], DocumentInfo::default());
+            let items = vec![Item::Document(
+                VirtualPath::new("doc.pdf").unwrap(),
+                BundleDocument::Paged(
+                    Box::new(doc),
+                    crate::PagedExtras {
+                        format: crate::PagedFormat::Pdf,
+                        anchors: Vec::new(),
+                    },
+                ),
+                Location::new(1),
+            )];
+            BundleIntrospector::new(&items)
+        };
+
+        let bi1 = make_bundle("Footnote body A");
+        let bi2 = make_bundle("Footnote body B");
+
+        let fn_sel = FootnoteElem::ELEM.select();
+        let fn_u1 = bi1.query_counter_updates(&fn_sel, false);
+        let fn_u2 = bi2.query_counter_updates(&fn_sel, false);
+        assert_eq!(fn_u1.len(), 1);
+        assert_eq!(fn_u1[0].update, Some(CounterUpdate::Step(NonZeroUsize::ONE)));
+        assert_eq!(fn_u1[0].page, None);
+        assert_eq!(*fn_u1, *fn_u2);
+        assert_eq!(typst_utils::hash128(&fn_u1), typst_utils::hash128(&fn_u2));
+
+        let page_sel = CounterUpdateElem::ELEM.select();
+        let pg_u = bi1.query_counter_updates(&page_sel, true);
+        assert_eq!(pg_u.len(), 1);
+        assert_eq!(pg_u[0].page, NonZeroUsize::new(2));
+        assert_eq!(pg_u[0].update, Some(CounterUpdate::Set(CounterState::init(true))));
     }
 }

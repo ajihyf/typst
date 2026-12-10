@@ -595,6 +595,37 @@ pub trait Count {
     fn update(&self) -> Option<CounterUpdate>;
 }
 
+/// A shared, lazily-hashed projection of counter updates returned by
+/// [`Introspector::query_counter_updates`].
+pub type CounterQueryUpdates = Arc<LazyHash<EcoVec<CounterQueryUpdate>>>;
+
+/// A projected entry returned by [`Introspector::query_counter_updates`].
+///
+/// Retains only the information required by counter sequence evaluation,
+/// omitting element bodies and locations so edits to unrelated content do not
+/// invalidate counter memoization.
+#[derive(Debug, Clone, PartialEq, Hash)]
+pub struct CounterQueryUpdate {
+    /// The counter update produced by the matched element, or `None` if the
+    /// element matches the selector without advancing the counter.
+    pub update: Option<CounterUpdate>,
+    /// The physical page of the matched element when requested for the page
+    /// counter (`include_page == true`), or `None` otherwise.
+    pub page: Option<NonZeroUsize>,
+}
+
+impl CounterQueryUpdate {
+    /// Projects a matched introspectable element into its counter update and
+    /// optional physical page.
+    pub fn from_elem(elem: &Content, page: Option<NonZeroUsize>) -> Self {
+        let update = match elem.with::<dyn Count>() {
+            Some(countable) => countable.update(),
+            None => Some(CounterUpdate::Step(NonZeroUsize::ONE)),
+        };
+        Self { update, page }
+    }
+}
+
 /// Counts through elements with different levels.
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub struct CounterState(pub SmallVec<[u64; 3]>);
@@ -943,12 +974,11 @@ fn sequence_impl(
     let mut page = NonZeroUsize::ONE;
     let mut stops = eco_vec![(current.clone(), page)];
 
-    for elem in introspector.query(selector) {
+    let updates = introspector.query_counter_updates(selector, counter.is_page());
+    for entry in updates.iter() {
         if counter.is_page() {
             let prev = page;
-            page = introspector
-                .page(elem.location().unwrap())
-                .unwrap_or(NonZeroUsize::ONE);
+            page = entry.page.unwrap_or(NonZeroUsize::ONE);
 
             let delta = page.get() - prev.get();
             if delta > 0 {
@@ -956,11 +986,8 @@ fn sequence_impl(
             }
         }
 
-        if let Some(update) = match elem.with::<dyn Count>() {
-            Some(countable) => countable.update(),
-            None => Some(CounterUpdate::Step(NonZeroUsize::ONE)),
-        } {
-            current.update(&mut engine, update)?;
+        if let Some(update) = &entry.update {
+            current.update(&mut engine, update.clone())?;
         }
 
         stops.push((current.clone(), page));

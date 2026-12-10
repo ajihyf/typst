@@ -1889,3 +1889,537 @@ OuterR
         );
     }
 }
+
+#[cfg(test)]
+mod counter_projection_tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+
+    use super::*;
+    use typst_html::HtmlDocument;
+    use typst_layout::PagedDocument;
+    use typst_library::diag::FileResult;
+    use typst_library::foundations::{
+        Bytes, Datetime, Duration, NativeElement, Selector, Value,
+    };
+    use typst_library::introspection::{
+        Counter, CounterUpdate, EmptyIntrospector, Introspector, MetadataElem,
+    };
+    use typst_library::layout::{Frame, FrameItem};
+    use typst_library::model::FootnoteElem;
+    use typst_library::text::{Font, FontBook};
+    use typst_syntax::{RootedPath, Source, VirtualPath, VirtualRoot};
+    use typst_utils::{LazyHash, NonZeroExt};
+
+    struct MultiFileWorld {
+        library: LazyHash<Library>,
+        book: LazyHash<FontBook>,
+        fonts: Vec<Font>,
+        main: FileId,
+        sources: HashMap<FileId, Source>,
+    }
+
+    impl MultiFileWorld {
+        fn new(files: &[(&str, &str)], features: Features) -> Self {
+            let library = Library::builder().with_features(features).build();
+            let fonts: Vec<Font> = typst_assets::fonts()
+                .flat_map(|data| Font::iter(Bytes::new(data)))
+                .collect();
+            let book = FontBook::from_fonts(&fonts);
+            let mut sources = HashMap::new();
+            let mut main = None;
+            for (path, text) in files {
+                let id = Self::file_id(path);
+                if *path == "main.typ" {
+                    main = Some(id);
+                }
+                sources.insert(id, Source::new(id, (*text).into()));
+            }
+            Self {
+                library: LazyHash::new(library),
+                book: LazyHash::new(book),
+                fonts,
+                main: main.expect("main.typ must be provided"),
+                sources,
+            }
+        }
+
+        fn file_id(path: &str) -> FileId {
+            FileId::new(RootedPath::new(
+                VirtualRoot::Project,
+                VirtualPath::new(path).unwrap(),
+            ))
+        }
+
+        fn set_source(&mut self, path: &str, text: &str) {
+            let id = Self::file_id(path);
+            let source = self.sources.get_mut(&id).expect("source exists");
+            source.replace(text);
+        }
+
+        fn edit_source(&mut self, path: &str, needle: &str, replacement: &str) {
+            let id = Self::file_id(path);
+            let source = self.sources.get_mut(&id).expect("source exists");
+            let start = source
+                .text()
+                .find(needle)
+                .unwrap_or_else(|| panic!("needle `{needle}` not found in `{path}`"));
+            source.edit(start..start + needle.len(), replacement);
+        }
+    }
+
+    impl World for MultiFileWorld {
+        fn library(&self) -> &LazyHash<Library> {
+            &self.library
+        }
+        fn book(&self) -> &LazyHash<FontBook> {
+            &self.book
+        }
+        fn main(&self) -> FileId {
+            self.main
+        }
+        fn source(&self, id: FileId) -> FileResult<Source> {
+            self.sources
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn file(&self, id: FileId) -> FileResult<Bytes> {
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
+        }
+        fn font(&self, index: usize) -> Option<Font> {
+            self.fonts.get(index).cloned()
+        }
+        fn today(&self, _: Option<Duration>) -> Option<Datetime> {
+            None
+        }
+    }
+
+    /// Returns the heap pointer of `LayoutedPage.inner` (tagged with
+    /// `FlowAreaKind::PageBody` under `Feature::EditorMetadata` so
+    /// `pages::finalize` never inlines it). When `layout_page_run_impl` hits
+    /// the `comemo` cache, `LayoutedPage.inner` is `Arc`-cloned directly from
+    /// the cached entry, so its items slice pointer stays identical across
+    /// compiles; a cache miss allocates a fresh `Vec` at a different address.
+    fn page_inner_items_ptr(
+        page_frame: &Frame,
+    ) -> *const (typst_library::layout::Point, FrameItem) {
+        page_frame
+            .items()
+            .find_map(|(_, item)| match item {
+                FrameItem::Group(group)
+                    if group.frame.flow_area_meta().is_some_and(|m| {
+                        m.kind == typst_library::layout::FlowAreaKind::PageBody
+                    }) =>
+                {
+                    Some(group.frame.items().as_slice().as_ptr())
+                }
+                _ => None,
+            })
+            .expect("page must contain uninlined PageBody inner frame")
+    }
+
+    fn collect_text(frame: &Frame, out: &mut String) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Text(text) => out.push_str(&text.text),
+                FrameItem::Group(group) => collect_text(&group.frame, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn query_metadata_strings(doc: &PagedDocument) -> Vec<String> {
+        doc.introspector()
+            .query(&MetadataElem::ELEM.select())
+            .into_iter()
+            .filter_map(|c| c.to_packed::<MetadataElem>().cloned())
+            .filter_map(|m| match m.value {
+                Value::Str(ref s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn footnote_body_edit_preserves_other_page_run_comemo_cache_and_per_page_numbering() {
+        let main = r#"#set page(
+  width: 260pt,
+  height: 240pt,
+  margin: (top: 36pt, bottom: 28pt, x: 24pt),
+  header: [Header #counter(footnote).update(0)],
+)
+#set text(font: "Libertinus Serif", size: 10pt)
+#set footnote(numbering: n => "[" + str(n) + "]")
+#include "ch1.typ"
+#pagebreak()
+#include "ch2.typ"
+#pagebreak()
+#include "ch3.typ"
+"#;
+        let ch1_v1 = r#"= Chapter 1
+First body#[#set footnote(numbering: _ => "");#footnote[Funding note unnumbered.]#counter(footnote).update(0)]
+Alpha#footnote[Original ch1 footnote one.] <fn-ref-target>
+Beta#footnote[Original ch1 footnote two.]
+Ref#footnote(<fn-ref-target>)
+#context metadata("ch1:" + str(counter(footnote).get().first()))
+"#;
+        let ch2 = r#"= Chapter 2
+Gamma#footnote[Chapter 2 footnote one.]
+Delta#footnote[Chapter 2 footnote two.]
+#context metadata("ch2:" + str(counter(footnote).get().first()))
+"#;
+        let ch3 = r#"= Chapter 3
+Epsilon#footnote[Chapter 3 footnote one.]
+#context metadata("ch3:" + str(counter(footnote).get().first()))
+"#;
+
+        let mut world = MultiFileWorld::new(
+            &[
+                ("main.typ", main),
+                ("ch1.typ", ch1_v1),
+                ("ch2.typ", ch2),
+                ("ch3.typ", ch3),
+            ],
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+
+        let warned1 = compile::<PagedDocument>(&world);
+        assert!(warned1.warnings.is_empty(), "v1 warnings: {:?}", warned1.warnings);
+        let doc1 = warned1.output.expect("v1 compiles");
+        assert_eq!(doc1.pages().len(), 3);
+        assert_eq!(
+            query_metadata_strings(&doc1),
+            vec!["ch1:2", "ch2:2", "ch3:1"],
+            "per-page reset, unnumbered funding footnote, and ref footnote must yield exact counts"
+        );
+
+        let p1_ptr_v1 = page_inner_items_ptr(&doc1.pages()[0].frame);
+        let p2_ptr_v1 = page_inner_items_ptr(&doc1.pages()[1].frame);
+        let p3_ptr_v1 = page_inner_items_ptr(&doc1.pages()[2].frame);
+
+        // Edit ONLY the body text of a footnote in Chapter 1.
+        let ch1_v2 =
+            ch1_v1.replace("Original ch1 footnote one.", "Edited ch1 footnote one!");
+        world.set_source("ch1.typ", &ch1_v2);
+
+        let warned2 = compile::<PagedDocument>(&world);
+        assert!(warned2.warnings.is_empty(), "v2 warnings: {:?}", warned2.warnings);
+        let doc2 = warned2.output.expect("v2 compiles");
+        assert_eq!(doc2.pages().len(), 3);
+
+        let p1_ptr_v2 = page_inner_items_ptr(&doc2.pages()[0].frame);
+        let p2_ptr_v2 = page_inner_items_ptr(&doc2.pages()[1].frame);
+        let p3_ptr_v2 = page_inner_items_ptr(&doc2.pages()[2].frame);
+
+        assert!(
+            !std::ptr::eq(p1_ptr_v1, p1_ptr_v2),
+            "Chapter 1 must re-layout after its footnote body changes"
+        );
+        assert!(
+            std::ptr::eq(p2_ptr_v1, p2_ptr_v2),
+            "Chapter 2 layout_page_run must hit comemo cache when only Chapter 1 footnote body changes"
+        );
+        assert!(
+            std::ptr::eq(p3_ptr_v1, p3_ptr_v2),
+            "Chapter 3 layout_page_run must hit comemo cache when only Chapter 1 footnote body changes"
+        );
+
+        let mut p1_text = String::new();
+        collect_text(&doc2.pages()[0].frame, &mut p1_text);
+        assert!(
+            p1_text.contains("Edited ch1 footnote one!"),
+            "updated Chapter 1 footnote body must render: {p1_text}"
+        );
+        assert!(p1_text.contains("[1]") && p1_text.contains("[2]"));
+        assert_eq!(query_metadata_strings(&doc2), vec!["ch1:2", "ch2:2", "ch3:1"]);
+    }
+
+    #[test]
+    fn continuous_footnote_counter_caches_body_edits_and_invalidates_structural_changes()
+    {
+        let main = r#"#set page(width: 260pt, height: 220pt, margin: 24pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+#include "ch1.typ"
+#pagebreak()
+#include "ch2.typ"
+"#;
+        let ch1_v1 = r#"= Ch1
+One#footnote[First body.] <fn1>
+Two#footnote[Second body.]
+"#;
+        let ch2 = r#"= Ch2
+Three#footnote[Third body.]
+#context metadata("ch2-fn:" + str(counter(footnote).get().first()))
+"#;
+
+        let mut world = MultiFileWorld::new(
+            &[("main.typ", main), ("ch1.typ", ch1_v1), ("ch2.typ", ch2)],
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+
+        let doc1 = compile::<PagedDocument>(&world).output.expect("v1 compiles");
+        assert_eq!(query_metadata_strings(&doc1), vec!["ch2-fn:3"]);
+        let p2_v1 = page_inner_items_ptr(&doc1.pages()[1].frame);
+
+        // 1. Body-only edit in ch1 keeps ch2 cached.
+        world.set_source(
+            "ch1.typ",
+            r#"= Ch1
+One#footnote[First body revised.] <fn1>
+Two#footnote[Second body.]
+"#,
+        );
+        let doc2 = compile::<PagedDocument>(&world).output.expect("v2 compiles");
+        assert_eq!(query_metadata_strings(&doc2), vec!["ch2-fn:3"]);
+        assert!(
+            std::ptr::eq(p2_v1, page_inner_items_ptr(&doc2.pages()[1].frame)),
+            "continuous footnote body edit in ch1 must not invalidate ch2"
+        );
+
+        // 2. Converting the second footnote into a reference `<fn1>` changes
+        // `FootnoteElem::update()` from `Some(Step(1))` to `None`, so ch2 MUST
+        // invalidate and renumber from 3 to 2.
+        world.set_source(
+            "ch1.typ",
+            r#"= Ch1
+One#footnote[First body revised.] <fn1>
+Two#footnote(<fn1>)
+"#,
+        );
+        let doc3 = compile::<PagedDocument>(&world).output.expect("v3 compiles");
+        assert_eq!(query_metadata_strings(&doc3), vec!["ch2-fn:2"]);
+        let p2_v3 = page_inner_items_ptr(&doc3.pages()[1].frame);
+        assert!(
+            !std::ptr::eq(p2_v1, p2_v3),
+            "switching a footnote from content to reference must invalidate ch2"
+        );
+
+        // 3. Adding a manual `counter(footnote).update(10)` in ch1 must
+        // invalidate ch2 and advance it to 11.
+        world.set_source(
+            "ch1.typ",
+            r#"= Ch1
+One#footnote[First body revised.] <fn1>
+#counter(footnote).update(10)
+"#,
+        );
+        let doc4 = compile::<PagedDocument>(&world).output.expect("v4 compiles");
+        assert_eq!(query_metadata_strings(&doc4), vec!["ch2-fn:11"]);
+        assert!(
+            !std::ptr::eq(p2_v3, page_inner_items_ptr(&doc4.pages()[1].frame)),
+            "adding counter(footnote).update(10) must invalidate ch2"
+        );
+    }
+
+    #[test]
+    fn single_file_incremental_source_edit_preserves_later_page_run_cache() {
+        let src = r#"#set page(width: 240pt, height: 200pt, margin: 20pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+Ch1#footnote[Single file fn1.]
+#pagebreak()
+Ch2#footnote[Single file fn2.]
+#context metadata("fn:" + str(counter(footnote).get().first()))
+"#;
+        let mut world = MultiFileWorld::new(
+            &[("main.typ", src)],
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+        let doc1 = compile::<PagedDocument>(&world).output.expect("v1 compiles");
+        let p2_v1 = page_inner_items_ptr(&doc1.pages()[1].frame);
+        assert_eq!(query_metadata_strings(&doc1), vec!["fn:2"]);
+
+        world.edit_source("main.typ", "Single file fn1.", "Single file fn1 edited!");
+        let doc2 = compile::<PagedDocument>(&world).output.expect("v2 compiles");
+        assert_eq!(query_metadata_strings(&doc2), vec!["fn:2"]);
+        assert!(
+            std::ptr::eq(p2_v1, page_inner_items_ptr(&doc2.pages()[1].frame)),
+            "single-file Source::edit inside ch1 footnote body must keep ch2 cached"
+        );
+    }
+
+    #[test]
+    fn counter_projection_covers_heading_figure_equation_page_label_and_custom_counters()
+    {
+        let main = r#"#set page(width: 300pt, height: 600pt, margin: 24pt)
+#set text(font: "Libertinus Serif", size: 10pt)
+#set heading(numbering: "1.1")
+#set math.equation(numbering: "(1)")
+#include "ch1.typ"
+#pagebreak()
+#include "ch2.typ"
+"#;
+        let ch1_v1 = r#"= Heading One
+== Sub Heading One
+#heading(numbering: none)[Unnumbered Heading]
+#figure(rect(width: 20pt, height: 10pt), kind: image, supplement: [Fig], caption: [Image cap v1])
+#figure(table(columns: 1, [Cell v1]), kind: table, supplement: [Tbl], caption: [Table cap v1])
+#figure(rect(width: 10pt, height: 10pt), kind: image, supplement: [Fig], numbering: none)
+$ a + b = c $
+$x + y$
+#math.equation(block: true, numbering: none)[$ z = 1 $]
+#footnote[Ch1 fn v1]
+#counter("custom").step()
+#counter("custom").update(n => n + 4)
+#metadata("tag-a") <custom-tag>
+"#;
+        let ch2 = r#"#counter(page).update(10)
+= Heading Two
+#figure(rect(width: 20pt, height: 10pt), kind: image, supplement: [Fig], caption: [Ch2 img])
+#figure(table(columns: 1, [Ch2 cell]), kind: table, supplement: [Tbl], caption: [Ch2 tbl])
+$ e = m c^2 $
+#footnote[Ch2 fn]
+#counter("custom").step(level: 2)
+#metadata("tag-b") <custom-tag>
+#context {
+  let h = counter(heading).get()
+  let fig_all = counter(figure).get()
+  let fig_img = counter(figure.where(kind: image)).get()
+  let fig_tbl = counter(figure.where(kind: table)).get()
+  let eq = counter(math.equation).get()
+  let fn_c = counter(footnote).get()
+  let pg = counter(page).get()
+  let pg_both = counter(page).display("1/1", both: true)
+  let custom = counter("custom").get()
+  let custom_final = counter("custom").final()
+  let tag_c = counter(<custom-tag>).get()
+  metadata(
+    "h=" + repr(h)
+    + ";fig=" + repr(fig_all)
+    + ";img=" + repr(fig_img)
+    + ";tbl=" + repr(fig_tbl)
+    + ";eq=" + repr(eq)
+    + ";fn=" + repr(fn_c)
+    + ";pg=" + repr(pg)
+    + ";pgb=" + pg_both
+    + ";cust=" + repr(custom)
+    + ";custf=" + repr(custom_final)
+    + ";tag=" + repr(tag_c)
+  )
+}
+"#;
+
+        let mut world = MultiFileWorld::new(
+            &[("main.typ", main), ("ch1.typ", ch1_v1), ("ch2.typ", ch2)],
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+        let warned1 = compile::<PagedDocument>(&world);
+        assert!(warned1.warnings.is_empty(), "v1 warnings: {:?}", warned1.warnings);
+        let doc1 = warned1.output.expect("v1 compiles");
+        assert_eq!(doc1.pages().len(), 2, "ch1 and ch2 should each occupy 1 page");
+        let expected_v1 = "h=(2,);fig=(4,);img=(2,);tbl=(2,);eq=(2,);fn=(2,);pg=(10,);pgb=10/10;cust=(5, 1);custf=(5, 1);tag=(2,)";
+        let meta1 = query_metadata_strings(&doc1);
+        assert!(
+            meta1.iter().any(|s| s == expected_v1),
+            "unexpected v1 counter snapshot: {meta1:?}"
+        );
+        let p2_v1 = page_inner_items_ptr(&doc1.pages()[1].frame);
+
+        // Edit ONLY the bodies/captions of heading, figure, equation, and
+        // footnote in ch1 via incremental `Source::edit` (preserving the
+        // `n => n + 4` closure's AST span). Chapter 2's layout_page_run MUST
+        // stay cached!
+        world.edit_source("ch1.typ", "Heading One", "Heading One Revised");
+        world.edit_source("ch1.typ", "Sub Heading One", "Sub Heading One Revised");
+        world.edit_source("ch1.typ", "Image cap v1", "Image cap v2");
+        world.edit_source("ch1.typ", "Cell v1", "Cell v2");
+        world.edit_source("ch1.typ", "a + b = c", "a + b = d");
+        world.edit_source("ch1.typ", "Ch1 fn v1", "Ch1 fn v2");
+
+        let warned2 = compile::<PagedDocument>(&world);
+        assert!(warned2.warnings.is_empty(), "v2 warnings: {:?}", warned2.warnings);
+        let doc2 = warned2.output.expect("v2 compiles");
+        let meta2 = query_metadata_strings(&doc2);
+        assert!(
+            meta2.iter().any(|s| s == expected_v1),
+            "v2 counter snapshot drifted: {meta2:?}"
+        );
+        assert!(
+            std::ptr::eq(p2_v1, page_inner_items_ptr(&doc2.pages()[1].frame)),
+            "editing heading/figure/equation/footnote bodies in ch1 must preserve ch2 comemo cache"
+        );
+
+        // Now change structural counting semantics in ch1 (unnumber Heading One,
+        // number the unnumbered image figure, number the unnumbered equation,
+        // and change custom counter closure). Ch2 MUST invalidate and update.
+        world.edit_source(
+            "ch1.typ",
+            "= Heading One Revised",
+            "#heading(numbering: none)[Heading One Revised]",
+        );
+        world.edit_source(
+            "ch1.typ",
+            "#figure(rect(width: 10pt, height: 10pt), kind: image, supplement: [Fig], numbering: none)",
+            "#figure(rect(width: 10pt, height: 10pt), kind: image, supplement: [Fig])",
+        );
+        world.edit_source(
+            "ch1.typ",
+            "#math.equation(block: true, numbering: none)[$ z = 1 $]",
+            "#math.equation(block: true)[$ z = 1 $]",
+        );
+        world.edit_source("ch1.typ", "n => n + 4", "n => n + 9");
+
+        let warned3 = compile::<PagedDocument>(&world);
+        assert!(warned3.warnings.is_empty(), "v3 warnings: {:?}", warned3.warnings);
+        let doc3 = warned3.output.expect("v3 compiles");
+        let expected_v3 = "h=(1,);fig=(5,);img=(3,);tbl=(2,);eq=(3,);fn=(2,);pg=(10,);pgb=10/10;cust=(10, 1);custf=(10, 1);tag=(2,)";
+        let meta3 = query_metadata_strings(&doc3);
+        assert!(
+            meta3.iter().any(|s| s == expected_v3),
+            "v3 counter snapshot mismatch: {meta3:?}"
+        );
+        assert!(
+            !std::ptr::eq(p2_v1, page_inner_items_ptr(&doc3.pages()[1].frame)),
+            "structural counting changes in ch1 must invalidate ch2"
+        );
+    }
+
+    #[test]
+    fn empty_and_html_introspectors_project_counter_updates_cleanly() {
+        let fn_selector = Counter::of(FootnoteElem::ELEM).select(
+            EmptyIntrospector.track(),
+            typst_library::introspection::Location::new(0),
+        );
+        assert!(
+            EmptyIntrospector
+                .query_counter_updates(&fn_selector, false)
+                .is_empty()
+        );
+        assert!(EmptyIntrospector.query_counter_updates(&fn_selector, true).is_empty());
+
+        let html_v1 = r#"#set heading(numbering: "1.")
+= Title
+Body#footnote[HTML footnote v1.] <hfn>
+Again#footnote(<hfn>)
+#counter("c").update(3)
+#context [#counter(heading).get() #counter(footnote).get() #counter("c").get() #counter(page).get()]
+"#;
+        let mut world = MultiFileWorld::new(
+            &[("main.typ", html_v1)],
+            Features::from_iter([Feature::Html]),
+        );
+        let doc1 = compile::<HtmlDocument>(&world).output.expect("html v1 compiles");
+        let proj1 = doc1.introspector().query_counter_updates(&fn_selector, false);
+        assert_eq!(proj1.len(), 2);
+        assert_eq!(proj1[0].update, Some(CounterUpdate::Step(NonZeroUsize::ONE)));
+        assert_eq!(proj1[0].page, None);
+        assert_eq!(proj1[1].update, None);
+        assert_eq!(proj1[1].page, None);
+
+        // Editing the HTML footnote body produces an identical projected update list.
+        world.set_source(
+            "main.typ",
+            &html_v1.replace("HTML footnote v1.", "HTML footnote v2!"),
+        );
+        let doc2 = compile::<HtmlDocument>(&world).output.expect("html v2 compiles");
+        let proj2 = doc2.introspector().query_counter_updates(&fn_selector, false);
+        assert_eq!(*proj1, *proj2);
+        assert_eq!(typst_utils::hash128(&proj1), typst_utils::hash128(&proj2));
+
+        // Page counter query on HTML introspector returns `page: None`.
+        let page_sel =
+            Selector::Elem(typst_library::introspection::CounterUpdateElem::ELEM, None);
+        let page_proj = doc2.introspector().query_counter_updates(&page_sel, true);
+        assert!(page_proj.iter().all(|entry| entry.page.is_none()));
+    }
+}

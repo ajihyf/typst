@@ -2,17 +2,20 @@ use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use comemo::{Track, Tracked};
 use ecow::{EcoString, EcoVec};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use typst_syntax::VirtualPath;
+use typst_utils::{LazyHash, singleton};
 
 use crate::diag::{StrResult, bail};
 use crate::foundations::{Content, Label, Repr, Selector};
-use crate::introspection::{DocumentPosition, Location, Tag};
+use crate::introspection::{
+    CounterQueryUpdate, CounterQueryUpdates, DocumentPosition, Location, Tag,
+};
 use crate::model::Numbering;
 
 /// Serves inquiries for pieces of information from the compilation output.
@@ -45,6 +48,17 @@ pub trait Introspector: Send + Sync {
     /// An optimized version of `query(selector.before(end, true).len()` used by
     /// counters and state.
     fn query_count_before(&self, selector: &Selector, end: Location) -> usize;
+
+    /// An optimized version of `query(selector)` for counters that projects
+    /// each matched element down to its counter update (and optionally its
+    /// physical page for the page counter), omitting element bodies and
+    /// locations so edits to unrelated fields do not invalidate counter
+    /// memoization.
+    fn query_counter_updates(
+        &self,
+        selector: &Selector,
+        include_page: bool,
+    ) -> CounterQueryUpdates;
 
     /// Checks how many times a label exists.
     fn label_count(&self, label: Label) -> usize;
@@ -122,6 +136,10 @@ impl Introspector for EmptyIntrospector {
         0
     }
 
+    fn query_counter_updates(&self, _: &Selector, _: bool) -> CounterQueryUpdates {
+        singleton!(CounterQueryUpdates, Arc::new(LazyHash::new(EcoVec::new()))).clone()
+    }
+
     fn label_count(&self, _: Label) -> usize {
         0
     }
@@ -187,6 +205,10 @@ pub struct ElementIntrospector<P> {
     /// subqueries. Example: Individual counter queries with `before` that
     /// all depend on a global counter query.
     queries: QueryCache,
+    /// Caches projected counter queries so repeated comemo validation checks
+    /// across cached page runs reuse both the projected vector and its lazy
+    /// hash in O(1).
+    counter_queries: CounterQueryCache,
 }
 
 impl<P> ElementIntrospector<P> {
@@ -404,6 +426,34 @@ impl<P> ElementIntrospector<P> {
         }
     }
 
+    /// Projects all elements matching `selector` into their counter updates
+    /// (and optionally their physical pages via `page_of` when `include_page`
+    /// is true), omitting element bodies and locations.
+    pub fn query_counter_updates(
+        &self,
+        selector: &Selector,
+        include_page: bool,
+        mut page_of: impl FnMut(Location) -> Option<NonZeroUsize>,
+    ) -> CounterQueryUpdates {
+        let key = (typst_utils::hash128(selector), include_page);
+        if let Some(output) = self.counter_queries.get(key) {
+            return output;
+        }
+
+        let elems = self.query(selector);
+        let output = elems
+            .iter()
+            .map(|elem| {
+                let page =
+                    include_page.then(|| page_of(elem.location().unwrap())).flatten();
+                CounterQueryUpdate::from_elem(elem, page)
+            })
+            .collect::<EcoVec<_>>();
+        let output = Arc::new(LazyHash::new(output));
+        self.counter_queries.insert(key, output.clone());
+        output
+    }
+
     /// Checks how many times a label exists.
     pub fn label_count(&self, label: Label) -> usize {
         self.labels.get(&label).len()
@@ -590,6 +640,7 @@ impl<P> ElementIntrospectorBuilder<P> {
             locations: self.locations,
             labels: self.labels,
             queries: QueryCache::default(),
+            counter_queries: CounterQueryCache::default(),
         }
     }
 
@@ -697,6 +748,26 @@ impl QueryCache {
 }
 
 impl Clone for QueryCache {
+    fn clone(&self) -> Self {
+        Self(RwLock::new(self.0.read().unwrap().clone()))
+    }
+}
+
+/// Caches projected counter queries keyed by `(selector_hash, include_page)`.
+#[derive(Default)]
+struct CounterQueryCache(RwLock<FxHashMap<(u128, bool), CounterQueryUpdates>>);
+
+impl CounterQueryCache {
+    fn get(&self, key: (u128, bool)) -> Option<CounterQueryUpdates> {
+        self.0.read().unwrap().get(&key).cloned()
+    }
+
+    fn insert(&self, key: (u128, bool), output: CounterQueryUpdates) {
+        self.0.write().unwrap().insert(key, output);
+    }
+}
+
+impl Clone for CounterQueryCache {
     fn clone(&self) -> Self {
         Self(RwLock::new(self.0.read().unwrap().clone()))
     }
