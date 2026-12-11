@@ -99,17 +99,8 @@ impl Introspector for PagedIntrospector {
         self.elements.query_count_before(selector, end)
     }
 
-    fn query_counter_updates(
-        &self,
-        selector: &Selector,
-        include_page: bool,
-    ) -> CounterQueryUpdates {
-        if include_page {
-            self.elements
-                .query_counter_updates_with_page(selector, |loc| self.page(loc))
-        } else {
-            self.elements.query_counter_updates(selector)
-        }
+    fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates {
+        self.elements.query_counter_updates(selector)
     }
 
     fn label_count(&self, label: Label) -> usize {

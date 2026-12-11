@@ -92,7 +92,7 @@ impl Introspector for HtmlIntrospector {
         self.elements.query_count_before(selector, end)
     }
 
-    fn query_counter_updates(&self, selector: &Selector, _: bool) -> CounterQueryUpdates {
+    fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates {
         self.elements.query_counter_updates(selector)
     }
 

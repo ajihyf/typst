@@ -597,34 +597,10 @@ pub trait Count {
 
 /// A shared, lazily-hashed projection of counter updates returned by
 /// [`Introspector::query_counter_updates`].
-pub type CounterQueryUpdates = Arc<LazyHash<EcoVec<CounterQueryUpdate>>>;
-
-/// A projected entry returned by [`Introspector::query_counter_updates`].
 ///
-/// Retains only the information required by counter sequence evaluation,
-/// omitting element bodies and locations so edits to unrelated content do not
+/// Omits element bodies and locations so edits to unrelated content do not
 /// invalidate counter memoization.
-#[derive(Debug, Clone, PartialEq, Hash)]
-pub struct CounterQueryUpdate {
-    /// The counter update produced by the matched element, or `None` if the
-    /// element matches the selector without advancing the counter.
-    pub update: Option<CounterUpdate>,
-    /// The physical page of the matched element when requested for the page
-    /// counter (`include_page == true`), or `None` otherwise.
-    pub page: Option<NonZeroUsize>,
-}
-
-impl CounterQueryUpdate {
-    /// Projects a matched introspectable element into its counter update and
-    /// optional physical page.
-    pub fn from_elem(elem: &Content, page: Option<NonZeroUsize>) -> Self {
-        let update = match elem.with::<dyn Count>() {
-            Some(countable) => countable.update(),
-            None => Some(CounterUpdate::Step(NonZeroUsize::ONE)),
-        };
-        Self { update, page }
-    }
-}
+pub type CounterQueryUpdates = Arc<LazyHash<EcoVec<Option<CounterUpdate>>>>;
 
 /// Counts through elements with different levels.
 #[derive(Debug, Clone, PartialEq, Hash)]
@@ -974,23 +950,36 @@ fn sequence_impl(
     let mut page = NonZeroUsize::ONE;
     let mut stops = eco_vec![(current.clone(), page)];
 
-    let updates = introspector.query_counter_updates(selector, counter.is_page());
-    for entry in updates.iter() {
-        if counter.is_page() {
+    if counter.is_page() {
+        for elem in introspector.query(selector) {
             let prev = page;
-            page = entry.page.unwrap_or(NonZeroUsize::ONE);
+            page = introspector
+                .page(elem.location().unwrap())
+                .unwrap_or(NonZeroUsize::ONE);
 
             let delta = page.get() - prev.get();
             if delta > 0 {
                 current.step(NonZeroUsize::ONE, delta as u64);
             }
-        }
 
-        if let Some(update) = &entry.update {
-            current.update(&mut engine, update.clone())?;
-        }
+            if let Some(elem) = elem.with::<dyn Count>() {
+                if let Some(update) = elem.update() {
+                    current.update(&mut engine, update)?;
+                }
+            } else {
+                current.step(NonZeroUsize::ONE, 1);
+            }
 
-        stops.push((current.clone(), page));
+            stops.push((current.clone(), page));
+        }
+    } else {
+        for update in introspector.query_counter_updates(selector).iter() {
+            if let Some(update) = update {
+                current.update(&mut engine, update.clone())?;
+            }
+
+            stops.push((current.clone(), page));
+        }
     }
 
     Ok(stops)
