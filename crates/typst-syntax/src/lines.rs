@@ -190,7 +190,7 @@ impl Lines<String> {
         while !old.is_char_boundary(old.len() - suffix)
             || !new.is_char_boundary(new.len() - suffix)
         {
-            suffix += 1;
+            suffix -= 1;
         }
 
         Some((prefix, suffix))
@@ -286,6 +286,33 @@ mod tests {
     use super::*;
 
     const TEST: &str = "ä\tcde\nf💛g\r\nhi\rjkl";
+
+    #[test]
+    fn test_replace_utf8_boundaries() {
+        for (old, new, range) in [
+            ("乙", "丙", Some((0, 0))),
+            ("\u{10000}", "\u{20000}", Some((0, 0))),
+            ("a乙\n中", "a💙\n中", Some((1, 4))),
+            ("e😁!", "e\u{301}!", Some((1, 1))),
+            ("乙乙", "乙", Some((3, 0))),
+            ("", "乙", Some((0, 0))),
+            ("乙", "", Some((0, 0))),
+            ("乙", "乙", None),
+        ] {
+            let mut lines = Lines::new(old.to_string());
+            assert_eq!(lines.replacement_range(new), range);
+            assert_eq!(lines.replace(new), old != new);
+            assert_eq!(lines.text(), new);
+            assert_eq!(lines.0.lines, Lines::new(new).0.lines);
+
+            let mut source = crate::Source::detached(old);
+            let reparsed = source.replace(new);
+            let reference = crate::Source::detached(new);
+            assert!(new.get(reparsed).is_some());
+            assert_eq!(source.text(), reference.text());
+            assert!(source.root().spanless_eq(reference.root()));
+        }
+    }
 
     #[test]
     fn test_source_file_new() {
