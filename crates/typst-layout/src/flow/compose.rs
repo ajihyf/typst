@@ -20,7 +20,8 @@ use typst_syntax::Span;
 use typst_utils::{NonZeroExt, Numeric};
 
 use super::{
-    Config, FlowMode, FlowResult, LineNumberConfig, PlacedChild, Stop, Work, distribute,
+    Config, FlowMode, FlowResult, LineNumberConfig, MultiChild, PlacedChild, Stop, Work,
+    distribute,
 };
 
 /// Attach [`FlowAreaMetadata`] to a laid-out flow area frame without
@@ -82,6 +83,17 @@ pub(super) enum FootnoteMigration {
     First,
     /// An in-flow group can move with all of its notes.
     Group,
+}
+
+/// A footnote batch can only append entries, skip records and queued notes.
+/// It may start a spill, but never consumes an existing one.
+struct FootnoteCheckpoint {
+    entries: usize,
+    skips: usize,
+    bottom: Abs,
+    width: Abs,
+    had_spill: bool,
+    queued: usize,
 }
 
 /// State for composition.
@@ -454,6 +466,76 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         find_in_frame_impl::<FootnoteElem>(notes, frame, Abs::zero());
     }
 
+    fn footnote_checkpoint(&self) -> FootnoteCheckpoint {
+        let area = &self.column_insertions;
+        FootnoteCheckpoint {
+            entries: area.footnotes.len(),
+            skips: area.skips.len(),
+            bottom: area.bottom_size,
+            width: area.width,
+            had_spill: self.footnote_spill.is_some(),
+            queued: self.footnote_queue.len(),
+        }
+    }
+
+    fn restore_footnotes(&mut self, checkpoint: FootnoteCheckpoint) {
+        let area = &mut self.column_insertions;
+        area.footnotes.truncate(checkpoint.entries);
+        area.skips.truncate(checkpoint.skips);
+        area.bottom_size = checkpoint.bottom;
+        area.width = checkpoint.width;
+        if checkpoint.entries == 0 {
+            area.footnote_separator = None;
+        }
+        if !checkpoint.had_spill {
+            self.footnote_spill = None;
+        }
+        self.footnote_queue.truncate(checkpoint.queued);
+    }
+
+    /// A breakable successor can fill the entire remaining column. Give the
+    /// heading notes a chance to shrink its first fragment, but only commit
+    /// them if that fragment still contains something to follow the heading.
+    pub fn footnotes_before_block(
+        &mut self,
+        regions: Regions,
+        notes: &mut Vec<(Abs, Packed<FootnoteElem>)>,
+        block: &'b MultiChild<'a>,
+        movable: bool,
+    ) -> FlowResult<()> {
+        let checkpoint = self.footnote_checkpoint();
+        let migration =
+            if movable { FootnoteMigration::Group } else { FootnoteMigration::Never };
+        match self.place_footnotes(&regions, notes.clone(), Abs::zero(), false, migration)
+        {
+            Err(stop @ Stop::Relayout(_)) => {
+                let mut pod = regions;
+                pod.size.y -= self.column_insertions.bottom_size - checkpoint.bottom;
+                if !pod.is_full() {
+                    let (first, spill) = block.layout(self.engine, pod)?;
+                    if !first.is_content_empty() {
+                        if spill.is_some() {
+                            return Err(stop);
+                        }
+                        // The entire block fits. Admit its own notes in the
+                        // same batch so a later note can still move the group.
+                        self.restore_footnotes(checkpoint);
+                        return Ok(());
+                    }
+                }
+                self.restore_footnotes(checkpoint);
+                if movable {
+                    return Err(Stop::Finish(false));
+                }
+                // At the top of a column, retry with the original fragment
+                // reserved so oversized entries can spill or queue.
+            }
+            Ok(()) => notes.clear(),
+            err => return err,
+        }
+        Ok(())
+    }
+
     /// Place all notes attached to the same frame or protected group.
     pub fn place_footnotes(
         &mut self,
@@ -473,13 +555,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // Decide once, before the first note shrinks the region. Otherwise a
         // second note could keep moving the same frame off an empty page.
         let can_move = !breakable && regions.may_progress();
-        let area = &self.column_insertions;
-        let count = area.footnotes.len();
-        let skips = area.skips.len();
-        let bottom = area.bottom_size;
-        let width = area.width;
-        let had_spill = self.footnote_spill.is_some();
-        let queued = self.footnote_queue.len();
+        let checkpoint = self.footnote_checkpoint();
 
         for (index, (y, elem)) in notes.into_iter().enumerate() {
             let migratable = can_move
@@ -502,18 +578,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
                 // Roll back the entire batch, including the separator, if
                 // a later entry cannot start alongside the same frame.
                 Err(stop @ Stop::Finish(_)) => {
-                    let area = &mut self.column_insertions;
-                    area.footnotes.truncate(count);
-                    area.skips.truncate(skips);
-                    area.bottom_size = bottom;
-                    area.width = width;
-                    if count == 0 {
-                        area.footnote_separator = None;
-                    }
-                    if !had_spill {
-                        self.footnote_spill = None;
-                    }
-                    self.footnote_queue.truncate(queued);
+                    self.restore_footnotes(checkpoint);
                     return Err(stop);
                 }
                 err => return err,

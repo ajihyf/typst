@@ -320,8 +320,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
 
         // Handle fractionally sized blocks.
         if let Some(fr) = single.fr {
-            self.composer
-                .footnotes(&self.regions, &frame, Abs::zero(), false, true)?;
+            self.out_of_flow_footnotes(&frame, false)?;
             self.flush_tags();
             self.items.push(Item::Fr(fr, 0, Some(single)));
             return Ok(());
@@ -354,6 +353,15 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
             // the spill, the whole child should be put in the next region to
             // avoid any invisible orphans at the end of this region.
             return Err(Stop::Finish(false));
+        }
+
+        if !multi.sticky && !self.pending.is_empty() && !frame.is_content_empty() {
+            self.composer.footnotes_before_block(
+                self.regions,
+                &mut self.pending,
+                multi,
+                self.sticky.is_some(),
+            )?;
         }
 
         self.frame(frame, multi.align, multi.sticky, true)?;
@@ -462,6 +470,22 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
         )
     }
 
+    // Fractional and absolutely placed frames do not end a sticky suffix.
+    // Their notes must neither overtake the suffix nor survive its migration.
+    fn out_of_flow_footnotes(
+        &mut self,
+        frame: &Frame,
+        breakable: bool,
+    ) -> FlowResult<()> {
+        if self.stickable.is_some() {
+            self.composer.collect_footnotes(frame, &mut self.pending);
+            Ok(())
+        } else {
+            self.composer
+                .footnotes(&self.regions, frame, Abs::zero(), breakable, true)
+        }
+    }
+
     /// Processes an absolutely or floatingly placed child.
     fn placed(&mut self, placed: &'b PlacedChild<'a>) -> FlowResult<()> {
         if placed.float {
@@ -481,8 +505,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
             self.regions.size.y -= weak_spacing;
         } else {
             let frame = placed.layout(self.composer.engine, self.regions.base())?;
-            self.composer
-                .footnotes(&self.regions, &frame, Abs::zero(), true, true)?;
+            self.out_of_flow_footnotes(&frame, true)?;
             self.flush_tags();
             self.items.push(Item::Placed(frame, placed));
         }
