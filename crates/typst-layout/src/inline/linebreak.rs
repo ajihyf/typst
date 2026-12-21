@@ -222,7 +222,6 @@ fn linebreak_best_fit<'a>(
     let metrics = CostMetrics::compute(p);
     let shrink_scale = (-metrics.min_ratio).max(0.0);
     let mut neg_events: Vec<(usize, Abs)> = Vec::new();
-    let mut max_recovery = Abs::zero();
     for (range, item) in &p.items {
         let nat = item.natural_width();
         if nat < Abs::zero() {
@@ -231,13 +230,14 @@ fn linebreak_best_fit<'a>(
         if let Item::Text(shaped) = item {
             for g in shaped.glyphs.iter() {
                 let (sl, sr) = g.shrinkability();
-                let min_adv = (g.x_advance - (sl + sr) * shrink_scale).at(g.size);
+                // `raw_ratio` clamps total shrinkability at zero (`max(0, S)`),
+                // and `max(0, S + s) - max(0, S) <= max(0, s)`. Clamp each side
+                // at zero so negative shrinkability (e.g. negative `spacing`)
+                // never understates the effective width reduction.
+                let pos_shrink = sl.max(Em::zero()) + sr.max(Em::zero());
+                let min_adv = (g.x_advance - pos_shrink * shrink_scale).at(g.size);
                 if min_adv < Abs::zero() {
                     neg_events.push((g.range.end, -min_adv));
-                }
-                let recovery = (sr * shrink_scale + Em::new(0.5)).at(g.size);
-                if recovery > max_recovery {
-                    max_recovery = recovery;
                 }
             }
         }
@@ -264,9 +264,12 @@ fn linebreak_best_fit<'a>(
                 }
                 acc = Abs::zero();
             } else {
-                // Include events ending at `end` because trailing weak spacing
-                // or trimmed spaces can be untrimmed by a later breakpoint.
-                while ev_idx > 0 && neg_events[ev_idx - 1].0 >= end {
+                // Include events at or after the layout-trimmed end (`>= layout`)
+                // because runs of trimmed trailing whitespace (e.g. negative
+                // `text.spacing`) and trailing weak spacing are untrimmed when
+                // a later breakpoint extends the line.
+                let trimmed_end = bp.trim(0, &p.text[..end]).layout;
+                while ev_idx > 0 && neg_events[ev_idx - 1].0 >= trimmed_end {
                     ev_idx -= 1;
                     acc += neg_events[ev_idx].1;
                 }
@@ -294,16 +297,30 @@ fn linebreak_best_fit<'a>(
                 ratio_and_cost(p, &metrics, width, pred, &attempt, bp, unbreakable);
 
             if ratio < metrics.min_ratio {
-                let effective_min_width =
-                    attempt.width - attempt.shrinkability() * shrink_scale;
+                let effective_min_width = attempt.width
+                    - attempt.shrinkability().max(Abs::zero()) * shrink_scale;
                 let has_soft_dash = attempt.dash == Some(Dash::Soft);
+                // Bound recovery solely from `attempt`'s own trailing glyph
+                // (whose adjustability was zeroed at line end) plus local
+                // boundary reshaping/kerning, so huge glyphs elsewhere in the
+                // paragraph never widen earlier lines' scans.
+                let tail_recovery = attempt
+                    .items
+                    .trailing_text()
+                    .and_then(|shaped| {
+                        shaped.glyphs.last().map(|g| {
+                            (g.x_advance.max(Em::zero()) * shrink_scale).at(g.size)
+                                + g.size * 0.5
+                        })
+                    })
+                    .unwrap_or_default();
                 if unbreakable {
                     fallback = Some((j, attempt));
                 }
                 let rem = rem_neg.get(j).copied().unwrap_or_default();
                 if bp == Breakpoint::Mandatory
                     || (!has_soft_dash
-                        && effective_min_width > width + max_recovery + rem)
+                        && effective_min_width > width + tail_recovery + rem)
                 {
                     break;
                 }
