@@ -15,7 +15,6 @@ use typst_syntax::link_prefix;
 use typst_utils::Scalar;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::line::Dash;
 use super::*;
 
 /// The cost of a line or inline layout.
@@ -211,9 +210,9 @@ fn linebreak_simple<'a>(
 
 /// Performs line breaking in single-line best-fit style. Each line
 /// independently chooses the lowest-cost feasible breakpoint up to the first
-/// overfull non-soft-dash candidate (allowing justification shrinking up to
-/// `min_ratio`, matching `linebreak_optimized`'s overfull cut-off) without
-/// global backtracking across earlier lines.
+/// overfull candidate (allowing justification shrinking up to `min_ratio`,
+/// matching `linebreak_optimized`'s overfull cut-off) without global
+/// backtracking across earlier lines.
 #[typst_macros::time]
 fn linebreak_best_fit<'a>(
     engine: &Engine,
@@ -231,7 +230,6 @@ fn linebreak_best_fit<'a>(
 
     while i < bps.len() {
         let mut best: Option<(usize, Cost, Line<'a>)> = None;
-        let mut fallback: Option<(usize, Line<'a>)> = None;
         let pred = lines.last().unwrap_or(&empty);
         let mut j = i;
 
@@ -243,15 +241,10 @@ fn linebreak_best_fit<'a>(
                 ratio_and_cost(p, &metrics, width, pred, &attempt, bp, unbreakable);
 
             if ratio < metrics.min_ratio {
-                let has_soft_dash = attempt.dash == Some(Dash::Soft);
-                if unbreakable {
-                    fallback = Some((j, attempt));
+                if best.is_none() {
+                    best = Some((j, cost, attempt));
                 }
-                if bp == Breakpoint::Mandatory || !has_soft_dash {
-                    break;
-                }
-                j += 1;
-                continue;
+                break;
             }
 
             if best.as_ref().is_none_or(|&(_, best_cost, _)| cost <= best_cost) {
@@ -263,13 +256,7 @@ fn linebreak_best_fit<'a>(
             j += 1;
         }
 
-        let (chosen_idx, chosen_line) = match best {
-            Some((idx, _, chosen)) => (idx, chosen),
-            None => match fallback {
-                Some(fb) => fb,
-                None => break,
-            },
-        };
+        let Some((chosen_idx, _, chosen_line)) = best else { break };
         lines.push(chosen_line);
         start = bps[chosen_idx].0;
         i = chosen_idx + 1;
