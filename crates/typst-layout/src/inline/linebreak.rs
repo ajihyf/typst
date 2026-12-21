@@ -248,33 +248,40 @@ fn linebreak_best_fit<'a>(
 
     // For each breakpoint `j`, bound the total negative effective-width
     // recovery that can still appear up to the next mandatory break. Using a
-    // suffix bound avoids O(N^2) scanning when a long paragraph contains a
-    // tiny negative spacing item while still finding every recoverable break.
+    // per-segment suffix bound avoids O(N^2) scanning when a long paragraph
+    // contains a tiny negative spacing item while keeping adjacent
+    // mandatory-delimited segments strictly isolated.
     let mut rem_neg: Vec<Abs> = Vec::new();
     if !neg_events.is_empty() {
         neg_events.sort_unstable_by_key(|&(pos, _)| pos);
         rem_neg.resize(bps.len(), Abs::zero());
-        let mut ev_idx = neg_events.len();
-        let mut acc = Abs::zero();
-        for j in (0..bps.len()).rev() {
-            let (end, bp, _) = bps[j];
-            if bp == Breakpoint::Mandatory {
-                while ev_idx > 0 && neg_events[ev_idx - 1].0 > end {
-                    ev_idx -= 1;
-                }
-                acc = Abs::zero();
-            } else {
-                // Include events at or after the layout-trimmed end (`>= layout`)
-                // because runs of trimmed trailing whitespace (e.g. negative
-                // `text.spacing`) and trailing weak spacing are untrimmed when
-                // a later breakpoint extends the line.
-                let trimmed_end = bp.trim(0, &p.text[..end]).layout;
-                while ev_idx > 0 && neg_events[ev_idx - 1].0 >= trimmed_end {
+        let mut seg_start_bp = 0;
+        let mut seg_start_byte = 0;
+        while seg_start_bp < bps.len() {
+            let mut seg_end_bp = seg_start_bp;
+            while seg_end_bp + 1 < bps.len() && bps[seg_end_bp].1 != Breakpoint::Mandatory
+            {
+                seg_end_bp += 1;
+            }
+            let seg_end_byte = bps[seg_end_bp].0;
+            let seg_lo_ev = neg_events.partition_point(|&(pos, _)| pos < seg_start_byte);
+            let mut ev_idx = neg_events.partition_point(|&(pos, _)| pos <= seg_end_byte);
+            let mut acc = Abs::zero();
+            for j in (seg_start_bp..seg_end_bp).rev() {
+                let (end, bp, _) = bps[j];
+                // Trim strictly within this segment so a leading whitespace or
+                // default-ignorable breakpoint after a mandatory break cannot
+                // reach back across the mandatory break into an earlier segment.
+                let trimmed_end =
+                    bp.trim(seg_start_byte, &p.text[seg_start_byte..end]).layout;
+                while ev_idx > seg_lo_ev && neg_events[ev_idx - 1].0 >= trimmed_end {
                     ev_idx -= 1;
                     acc += neg_events[ev_idx].1;
                 }
+                rem_neg[j] = acc;
             }
-            rem_neg[j] = acc;
+            seg_start_byte = seg_end_byte;
+            seg_start_bp = seg_end_bp + 1;
         }
     }
 
