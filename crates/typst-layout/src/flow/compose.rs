@@ -73,6 +73,17 @@ pub fn compose(
     .page(locator, regions)
 }
 
+/// Which entries may move their origin to the next region.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum FootnoteMigration {
+    /// The origin cannot move or is already at the top of the region.
+    Never,
+    /// A float or fractional block may migrate for the first entry only.
+    First,
+    /// An in-flow group can move with all of its notes.
+    Group,
+}
+
 /// State for composition.
 ///
 /// Sadly, we need that many lifetimes because &mut references are invariant and
@@ -407,8 +418,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
     /// produced the frame is breakable. If not, the frame is treated as atomic.
     ///
     /// The value of `migratable` indicates whether footnote migration should be
-    /// possible (at least for the first footnote found in the frame, as it is
-    /// forbidden for the second footnote onwards). It is usually `true` within
+    /// possible for the first footnote. It is usually `true` within
     /// the distributor and `false` elsewhere, as the distributor can handle
     /// [`Stop::Finish`] which is returned when migration is requested.
     pub fn footnotes(
@@ -419,19 +429,40 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         breakable: bool,
         migratable: bool,
     ) -> FlowResult<()> {
-        // Footnotes are only supported at the root level.
+        let mut notes = vec![];
+        self.collect_footnotes(frame, &mut notes);
+        let migration =
+            if migratable { FootnoteMigration::First } else { FootnoteMigration::Never };
+        self.place_footnotes(regions, notes, flow_need, breakable, migration)
+    }
+
+    /// Append the notes found in the pending tags and in a single frame.
+    pub fn collect_footnotes(
+        &self,
+        frame: &Frame,
+        notes: &mut Vec<(Abs, Packed<FootnoteElem>)>,
+    ) {
         if self.config.mode != FlowMode::Root {
-            return Ok(());
+            return;
         }
 
-        // Search for footnotes.
-        let mut notes = vec![];
         for tag in &self.work.tags {
             let Tag::Start(elem, _) = tag else { continue };
             let Some(note) = elem.to_packed::<FootnoteElem>() else { continue };
             notes.push((Abs::zero(), note.clone()));
         }
-        find_in_frame_impl::<FootnoteElem>(&mut notes, frame, Abs::zero());
+        find_in_frame_impl::<FootnoteElem>(notes, frame, Abs::zero());
+    }
+
+    /// Place all notes attached to the same frame or protected group.
+    pub fn place_footnotes(
+        &mut self,
+        regions: &Regions,
+        notes: Vec<(Abs, Packed<FootnoteElem>)>,
+        flow_need: Abs,
+        breakable: bool,
+        migration: FootnoteMigration,
+    ) -> FlowResult<()> {
         if notes.is_empty() {
             return Ok(());
         }
@@ -439,12 +470,24 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         let mut relayout = false;
         let mut regions = *regions;
 
-        // The first footnote's origin frame should be migratable if the region
-        // may progress (already checked by the footnote function) and if the
-        // origin frame isn't breakable (checked here).
-        let mut migratable = migratable && !breakable;
+        // Decide once, before the first note shrinks the region. Otherwise a
+        // second note could keep moving the same frame off an empty page.
+        let can_move = !breakable && regions.may_progress();
+        let area = &self.column_insertions;
+        let count = area.footnotes.len();
+        let skips = area.skips.len();
+        let bottom = area.bottom_size;
+        let width = area.width;
+        let had_spill = self.footnote_spill.is_some();
+        let queued = self.footnote_queue.len();
 
-        for (y, elem) in notes {
+        for (index, (y, elem)) in notes.into_iter().enumerate() {
+            let migratable = can_move
+                && match migration {
+                    FootnoteMigration::Never => false,
+                    FootnoteMigration::First => index == 0,
+                    FootnoteMigration::Group => true,
+                };
             // The amount of space used by the in-flow content that contains the
             // footnote marker. For a breakable frame, it's the y position of
             // the marker. For an unbreakable frame, it's the full height.
@@ -456,16 +499,25 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
                 Ok(()) => {}
                 // First handle more footnotes before relayouting.
                 Err(Stop::Relayout(_)) => relayout = true,
-                // Either of
-                // - A `Stop::Finish` indicating that the frame's origin element
-                //   should migrate to uphold the footnote invariant.
-                // - A fatal error.
+                // Roll back the entire batch, including the separator, if
+                // a later entry cannot start alongside the same frame.
+                Err(stop @ Stop::Finish(_)) => {
+                    let area = &mut self.column_insertions;
+                    area.footnotes.truncate(count);
+                    area.skips.truncate(skips);
+                    area.bottom_size = bottom;
+                    area.width = width;
+                    if count == 0 {
+                        area.footnote_separator = None;
+                    }
+                    if !had_spill {
+                        self.footnote_spill = None;
+                    }
+                    self.footnote_queue.truncate(queued);
+                    return Err(stop);
+                }
                 err => return err,
             }
-
-            // We only migrate the origin frame if the first footnote's first
-            // line didn't fit.
-            migratable = false;
         }
 
         // If this is set, we laid out at least one footnote, so we need a
@@ -487,7 +539,10 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
     ) -> FlowResult<()> {
         // Ignore reference footnotes and already processed ones.
         let loc = elem.location().unwrap();
-        if elem.is_ref() || self.skipped(loc) {
+        if elem.is_ref()
+            || self.skipped(loc)
+            || self.footnote_queue.iter().any(|note| note.location() == Some(loc))
+        {
             return Ok(());
         }
 
@@ -495,6 +550,9 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // well. We don't want to disrupt the order.
         let area = &mut self.column_insertions;
         if self.footnote_spill.is_some() || !self.footnote_queue.is_empty() {
+            if migratable {
+                return Err(Stop::Finish(false));
+            }
             self.footnote_queue.push(elem);
             return Ok(());
         }
@@ -555,10 +613,10 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // Logically, if moving the original frame can't improve the lack of
         // space, then migration should be inhibited. The space occupied by the
         // original frame is not relevant for that check. Therefore,
-        // `regions.may_progress()` must still be checked separately for
-        // migration, regardless of the presence of flow need.
+        // the caller checks `regions.may_progress()` before the first entry
+        // of the group, regardless of the presence of flow need.
         if first.is_content_empty() && exist_non_empty_frame {
-            if migratable && regions.may_progress() {
+            if migratable {
                 return Err(Stop::Finish(false));
             } else if regions.may_progress() || !flow_need.is_zero() {
                 self.footnote_queue.push(elem);

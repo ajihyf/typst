@@ -1,12 +1,15 @@
+use typst_library::foundations::Packed;
 use typst_library::introspection::Tag;
 use typst_library::layout::{
     Abs, Axes, FixedAlignment, Fr, Frame, FrameItem, Point, Region, Regions, Rel, Size,
 };
+use typst_library::model::FootnoteElem;
 use typst_utils::Numeric;
 
+use super::compose::FootnoteMigration;
 use super::{
-    Child, Composer, FlowResult, LineChild, MultiChild, MultiSpill, PlacedChild,
-    SingleChild, Stop, Work,
+    Child, Composer, FlowMode, FlowResult, LineChild, MultiChild, MultiSpill,
+    PlacedChild, SingleChild, Stop, Work,
 };
 
 /// Distributes as many children as fit from `composer.work` into the first
@@ -16,6 +19,8 @@ pub fn distribute(composer: &mut Composer, regions: Regions) -> FlowResult<Frame
         composer,
         regions,
         items: vec![],
+        lines_left: 0,
+        pending: vec![],
         sticky: None,
         stickable: None,
     };
@@ -39,6 +44,10 @@ struct Distributor<'a, 'b, 'x, 'y, 'z> {
     regions: Regions<'z>,
     /// Already laid out items, not yet aligned.
     items: Vec<Item<'a, 'b>>,
+    /// Lines left in a protected group, including the current line.
+    lines_left: u8,
+    /// Footnotes on sticky blocks and protected lines await the attached frame.
+    pending: Vec<(Abs, Packed<FootnoteElem>)>,
     /// A snapshot which can be restored to migrate a suffix of sticky blocks to
     /// the next region.
     sticky: Option<DistributionSnapshot<'a, 'b>>,
@@ -283,17 +292,22 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
         // following lines grouped by widow/orphan prevention, does not fit into
         // the current region, but does fit into the next region, finish the
         // region.
-        if !self.regions.size.y.fits(line.need)
-            && self
-                .regions
-                .iter()
-                .nth(1)
-                .is_some_and(|region| region.y.fits(line.need))
+        if line.following > 0
+            && self.regions.iter().nth(1).is_some_and(|next| next.y.fits(line.need))
         {
-            return Err(Stop::Finish(false));
+            if !self.regions.size.y.fits(line.need) {
+                return Err(Stop::Finish(false));
+            }
+            // Only the root flow can host footnotes. There, keep the group
+            // together until the last line's footnotes have been checked.
+            if self.composer.config.mode == FlowMode::Root {
+                self.lines_left = 1 + line.following;
+            }
         }
 
-        self.frame(line.frame.clone(), line.align, false, false)
+        self.frame(line.frame.clone(), line.align, self.lines_left > 1, false)?;
+        self.lines_left = self.lines_left.saturating_sub(1);
+        Ok(())
     }
 
     /// Processes an unbreakable block.
@@ -409,28 +423,43 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
             {
                 self.sticky = Some(self.snapshot());
             }
-        } else if !frame.is_content_empty() {
-            // If the frame isn't sticky, we can forget a previous snapshot. We
-            // interrupt a group of sticky blocks, if there was one, so we reset
-            // the saved stickable check for the next group of sticky blocks.
+        }
+
+        // A sticky suffix can be removed in finalize. Do not commit its
+        // insertions until we know the attached frame fits too. Keep the
+        // snapshot alive while processing the last frame: if any note needs
+        // to migrate, all of its host lines must follow.
+        let deferred = !self.pending.is_empty();
+        self.composer.collect_footnotes(&frame, &mut self.pending);
+        if !sticky
+            && (self.stickable.is_none()
+                || self.lines_left > 0
+                || !frame.is_content_empty())
+        {
+            self.flush_footnotes(frame.height(), breakable && !deferred)?;
             self.sticky = None;
             self.stickable = None;
         }
-
-        // Handle footnotes.
-        self.composer.footnotes(
-            &self.regions,
-            &frame,
-            frame.height(),
-            breakable,
-            true,
-        )?;
 
         // Push an item for the frame.
         self.regions.size.y -= frame.height();
         self.flush_tags();
         self.items.push(Item::Frame(frame, align));
         Ok(())
+    }
+
+    fn flush_footnotes(&mut self, height: Abs, breakable: bool) -> FlowResult<()> {
+        self.composer.place_footnotes(
+            &self.regions,
+            std::mem::take(&mut self.pending),
+            height,
+            breakable,
+            if self.stickable == Some(false) {
+                FootnoteMigration::Never
+            } else {
+                FootnoteMigration::Group
+            },
+        )
     }
 
     /// Processes an absolutely or floatingly placed child.
@@ -489,8 +518,18 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
         mut self,
         region: Region,
         init: DistributionSnapshot<'a, 'b>,
-        forced: bool,
+        mut forced: bool,
     ) -> FlowResult<Frame> {
+        // A forced break or end of flow can leave a sticky suffix without
+        // an attached frame. A suffix with no migration target stays here too.
+        if !self.pending.is_empty() && (forced || self.sticky.is_none()) {
+            self.trim_spacing();
+            match self.flush_footnotes(Abs::zero(), false) {
+                Err(Stop::Finish(_)) => forced = false,
+                result => result?,
+            }
+        }
+
         if forced {
             // If this is the very end of the flow, flush pending tags.
             self.flush_tags();

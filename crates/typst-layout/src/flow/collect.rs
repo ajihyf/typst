@@ -223,18 +223,22 @@ impl<'a> Collector<'a, '_, '_> {
             // - all lines if it's just three
             // - the first two lines if we're at the first line
             // - the last two lines if we're at the second to last line
-            let need = if prevent_all && i == 0 {
-                front_1 + leading + front_2 + leading + back_1
+            let (need, following) = if prevent_all && i == 0 {
+                (front_1 + leading + front_2 + leading + back_1, 2)
             } else if prevent_orphans && i == 0 {
-                front_1 + leading + front_2
+                (front_1 + leading + front_2, 1)
             } else if prevent_widows && i >= 2 && i + 2 == len {
-                back_2 + leading + back_1
+                (back_2 + leading + back_1, 1)
             } else {
-                frame.height()
+                (frame.height(), 0)
             };
 
-            self.output
-                .push(Child::Line(self.boxed(LineChild { frame, align, need })));
+            self.output.push(Child::Line(self.boxed(LineChild {
+                frame,
+                align,
+                need,
+                following,
+            })));
         }
     }
 
@@ -380,6 +384,8 @@ pub struct LineChild {
     pub frame: Frame,
     pub align: Axes<FixedAlignment>,
     pub need: Abs,
+    /// Number of following lines included in the need.
+    pub following: u8,
 }
 
 /// A child that encapsulates a prepared unbreakable block.

@@ -260,7 +260,7 @@ f23f7a0a0411586163a27c7aff1cb297 footnote-in-columns
 cfaa9e455bd7617f4bb5a28d6b9e6823 footnote-in-place
 bb9f1e98ebd41b9583dff1e84c84c972 footnote-in-table
 1ce4f3ec1d3b83b44bac1b97571d063d footnote-invariant
-7ad83c6abcda332ba994963414d487ba footnote-multiple-in-one-line
+311b7e420bc4e2742ada1b9429383a72 footnote-multiple-in-one-line
 a252091f292aed3987302683064498e7 footnote-nested
 502f6c04e65896e5cbc1498b596ffacf footnote-nested-break-across-pages
 8cffa3ce0779ca559dcc460e864c7223 footnote-numbering-too-high
