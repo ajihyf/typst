@@ -493,9 +493,9 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         self.footnote_queue.truncate(checkpoint.queued);
     }
 
-    /// A breakable successor can fill the entire remaining column. Give the
-    /// heading notes a chance to shrink its first fragment, but only commit
-    /// them if that fragment still contains something to follow the heading.
+    /// Reserve the pending entries, then check the successor in the reduced
+    /// region. Its own notes may shrink the fragment again, so keep the
+    /// checkpoint until all the corresponding markers have survived reflow.
     pub fn footnotes_before_block(
         &mut self,
         regions: Regions,
@@ -508,32 +508,80 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
             if movable { FootnoteMigration::Group } else { FootnoteMigration::Never };
         match self.place_footnotes(&regions, notes.clone(), Abs::zero(), false, migration)
         {
-            Err(stop @ Stop::Relayout(_)) => {
-                let mut pod = regions;
-                pod.size.y -= self.column_insertions.bottom_size - checkpoint.bottom;
-                if !pod.is_full() {
-                    let (first, spill) = block.layout(self.engine, pod)?;
-                    if !first.is_content_empty() {
-                        if spill.is_some() {
-                            return Err(stop);
-                        }
-                        // The entire block fits. Admit its own notes in the
-                        // same batch so a later note can still move the group.
-                        self.restore_footnotes(checkpoint);
-                        return Ok(());
-                    }
-                }
-                self.restore_footnotes(checkpoint);
-                if movable {
-                    return Err(Stop::Finish(false));
-                }
-                // At the top of a column, retry with the original fragment
-                // reserved so oversized entries can spill or queue.
+            Ok(()) => {
+                notes.clear();
+                return Ok(());
             }
-            Ok(()) => notes.clear(),
+            Err(Stop::Relayout(_)) => {}
             err => return err,
         }
+
+        let mut pod = regions;
+        pod.size.y -= self.column_insertions.bottom_size - checkpoint.bottom;
+        if !pod.is_full() {
+            let (first, _) = block.layout(self.engine, pod)?;
+            if !first.is_content_empty()
+                && self.footnotes_in_fragment(pod, block, &first, movable)?
+            {
+                return Err(Stop::Relayout(PlacementScope::Column));
+            }
+        }
+
+        self.restore_footnotes(checkpoint);
+        if movable {
+            return Err(Stop::Finish(false));
+        }
+        // At the top of a column, retry with the original fragment reserved
+        // so oversized entries can spill or queue.
         Ok(())
+    }
+
+    /// Try each marker from the first fragment at most once. Earlier entries
+    /// may already have moved a later marker out of this column.
+    fn footnotes_in_fragment(
+        &mut self,
+        mut pod: Regions,
+        block: &'b MultiChild<'a>,
+        first: &Frame,
+        movable: bool,
+    ) -> FlowResult<bool> {
+        let mut current = vec![];
+        self.collect_footnotes(first, &mut current);
+        for (_, note) in current.clone() {
+            let loc = note.location();
+            let Some(&(y, _)) = current.iter().find(|(_, n)| n.location() == loc) else {
+                continue;
+            };
+            let checkpoint = self.footnote_checkpoint();
+            let mut trial = pod;
+            match self.footnote(note.clone(), &mut trial, y, movable) {
+                Ok(()) => continue,
+                Err(Stop::Finish(_)) => return Ok(false),
+                Err(Stop::Relayout(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            if !trial.is_full() {
+                let (reflowed, _) = block.layout(self.engine, trial)?;
+                let mut remaining = vec![];
+                self.collect_footnotes(&reflowed, &mut remaining);
+                if !reflowed.is_content_empty()
+                    && remaining.iter().any(|(_, n)| n.location() == loc)
+                {
+                    pod = trial;
+                    current = remaining;
+                    continue;
+                }
+            }
+            if movable {
+                return Ok(false);
+            }
+            // Moving the whole group cannot help. Preserve the last viable
+            // fragment and postpone only the entry that displaced its marker.
+            self.restore_footnotes(checkpoint);
+            self.footnote_queue.push(note);
+        }
+        Ok(true)
     }
 
     /// Place all notes attached to the same frame or protected group.
