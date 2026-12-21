@@ -156,6 +156,7 @@ pub fn linebreak<'a>(
 ) -> Vec<Line<'a>> {
     match p.config.linebreaks {
         Linebreaks::Simple => linebreak_simple(engine, p, width),
+        Linebreaks::BestFit => linebreak_best_fit(engine, p, width),
         Linebreaks::Optimized => linebreak_optimized(engine, p, width),
     }
 }
@@ -202,6 +203,89 @@ fn linebreak_simple<'a>(
 
     if let Some((line, _)) = last {
         lines.push(line);
+    }
+
+    lines
+}
+
+/// Performs line breaking in single-line best-fit style. Each line
+/// independently chooses the lowest-cost feasible breakpoint (allowing
+/// justification shrinking up to `min_ratio`) without revising earlier lines.
+#[typst_macros::time]
+fn linebreak_best_fit<'a>(
+    engine: &Engine,
+    p: &'a Preparation<'a>,
+    width: Abs,
+) -> Vec<Line<'a>> {
+    let metrics = CostMetrics::compute(p);
+    let estimates = Estimates::compute(p);
+    let has_negative = p.items.iter().any(|(_, item)| {
+        item.natural_width() < Abs::zero()
+            || matches!(
+                item,
+                Item::Text(shaped)
+                    if shaped.glyphs.iter().any(|g| g.x_advance < Em::zero())
+            )
+    });
+    let skip_margin = p.config.font_size * 2.0;
+
+    let mut bps = Vec::with_capacity(64);
+    breakpoints(p, |end, bp, eaten| bps.push((end, bp, eaten)));
+
+    let empty = Line::empty();
+    let mut lines = Vec::with_capacity(16);
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < bps.len() {
+        let mut best: Option<(usize, Cost, Line<'a>)> = None;
+        let pred = lines.last().unwrap_or(&empty);
+        let mut j = i;
+
+        while j < bps.len() {
+            let (end, bp, eaten) = bps[j];
+
+            // Fast-forward past strictly dominated underfull prefixes when all
+            // widths are non-negative so long lines avoid redundant shaping.
+            if !has_negative
+                && bp == Breakpoint::Normal
+                && let Some(&(next_end, Breakpoint::Normal, _)) = bps.get(j + 1)
+                && estimates.widths.estimate(start..next_end) + skip_margin < width
+                && !p.text[start..next_end]
+                    .trim_end()
+                    .ends_with(['-', '\u{00AD}', '\u{2013}', '\u{2014}'])
+            {
+                j += 1;
+                continue;
+            }
+
+            let unbreakable = j == i;
+            let attempt = line(engine, p, start..end, bp, lines.last(), eaten);
+            let (ratio, cost) =
+                ratio_and_cost(p, &metrics, width, pred, &attempt, bp, unbreakable);
+
+            if ratio < metrics.min_ratio {
+                if best.is_none() {
+                    best = Some((j, cost, attempt));
+                }
+                break;
+            }
+
+            if bp == Breakpoint::Mandatory {
+                best = Some((j, cost, attempt));
+                break;
+            }
+
+            if best.as_ref().is_none_or(|&(_, best_cost, _)| cost <= best_cost) {
+                best = Some((j, cost, attempt));
+            }
+            j += 1;
+        }
+
+        let Some((chosen_idx, _, chosen_line)) = best else { break };
+        lines.push(chosen_line);
+        start = bps[chosen_idx].0;
+        i = chosen_idx + 1;
     }
 
     lines

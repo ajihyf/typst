@@ -356,7 +356,9 @@ pub struct ParElem {
     /// When this property is set to `{auto}`, its default value, optimized line
     /// breaks will be used for justified paragraphs. Enabling optimized line
     /// breaks for ragged paragraphs may also be worthwhile to improve the
-    /// appearance of the text.
+    /// appearance of the text. The `{"best-fit"}` mode picks the lowest-cost
+    /// feasible break line-by-line (allowing justification shrinking) without
+    /// backtracking to earlier lines.
     ///
     /// ```example
     /// #set page(width: 207pt)
@@ -627,6 +629,10 @@ impl Limit for Rel<Length> {
 pub enum Linebreaks {
     /// Determine the line breaks in a simple first-fit style.
     Simple,
+    /// Determine the line breaks greedily line-by-line by picking the
+    /// lowest-cost feasible break for each line without backtracking to
+    /// earlier lines.
+    BestFit,
     /// Optimize the line breaks for the whole paragraph.
     ///
     /// Typst will try to produce more evenly filled lines of text by
