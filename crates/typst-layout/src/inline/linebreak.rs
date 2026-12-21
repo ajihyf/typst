@@ -15,6 +15,7 @@ use typst_syntax::link_prefix;
 use typst_utils::Scalar;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::line::Dash;
 use super::*;
 
 /// The cost of a line or inline layout.
@@ -210,7 +211,8 @@ fn linebreak_simple<'a>(
 
 /// Performs line breaking in single-line best-fit style. Each line
 /// independently chooses the lowest-cost feasible breakpoint (allowing
-/// justification shrinking up to `min_ratio`) without revising earlier lines.
+/// justification shrinking up to `min_ratio`) without global backtracking
+/// across earlier lines.
 #[typst_macros::time]
 fn linebreak_best_fit<'a>(
     engine: &Engine,
@@ -218,16 +220,26 @@ fn linebreak_best_fit<'a>(
     width: Abs,
 ) -> Vec<Line<'a>> {
     let metrics = CostMetrics::compute(p);
-    let estimates = Estimates::compute(p);
-    let has_negative = p.items.iter().any(|(_, item)| {
-        item.natural_width() < Abs::zero()
-            || matches!(
-                item,
-                Item::Text(shaped)
-                    if shaped.glyphs.iter().any(|g| g.x_advance < Em::zero())
-            )
-    });
-    let skip_margin = p.config.font_size * 2.0;
+    let shrink_scale = (-metrics.min_ratio).max(0.0);
+    let mut has_non_monotonic = false;
+    let mut max_recovery = Abs::zero();
+    for (_, item) in &p.items {
+        if item.natural_width() < Abs::zero() {
+            has_non_monotonic = true;
+        }
+        if let Item::Text(shaped) = item {
+            for g in shaped.glyphs.iter() {
+                let (sl, sr) = g.shrinkability();
+                if g.x_advance - (sl + sr) * shrink_scale < Em::zero() {
+                    has_non_monotonic = true;
+                }
+                let recovery = (sr * shrink_scale + Em::new(0.5)).at(g.size);
+                if recovery > max_recovery {
+                    max_recovery = recovery;
+                }
+            }
+        }
+    }
 
     let mut bps = Vec::with_capacity(64);
     breakpoints(p, |end, bp, eaten| bps.push((end, bp, eaten)));
@@ -239,50 +251,51 @@ fn linebreak_best_fit<'a>(
 
     while i < bps.len() {
         let mut best: Option<(usize, Cost, Line<'a>)> = None;
+        let mut fallback: Option<(usize, Line<'a>)> = None;
         let pred = lines.last().unwrap_or(&empty);
         let mut j = i;
 
         while j < bps.len() {
             let (end, bp, eaten) = bps[j];
-
-            // Fast-forward past strictly dominated underfull prefixes when all
-            // widths are non-negative so long lines avoid redundant shaping.
-            if !has_negative
-                && bp == Breakpoint::Normal
-                && let Some(&(next_end, Breakpoint::Normal, _)) = bps.get(j + 1)
-                && estimates.widths.estimate(start..next_end) + skip_margin < width
-                && !p.text[start..next_end]
-                    .trim_end()
-                    .ends_with(['-', '\u{00AD}', '\u{2013}', '\u{2014}'])
-            {
-                j += 1;
-                continue;
-            }
-
             let unbreakable = j == i;
             let attempt = line(engine, p, start..end, bp, lines.last(), eaten);
             let (ratio, cost) =
                 ratio_and_cost(p, &metrics, width, pred, &attempt, bp, unbreakable);
 
             if ratio < metrics.min_ratio {
-                if best.is_none() {
-                    best = Some((j, cost, attempt));
+                let effective_min_width =
+                    attempt.width - attempt.shrinkability() * shrink_scale;
+                let has_soft_dash = attempt.dash == Some(Dash::Soft);
+                if unbreakable {
+                    fallback = Some((j, attempt));
                 }
-                break;
-            }
-
-            if bp == Breakpoint::Mandatory {
-                best = Some((j, cost, attempt));
-                break;
+                if bp == Breakpoint::Mandatory
+                    || (!has_non_monotonic
+                        && !has_soft_dash
+                        && effective_min_width > width + max_recovery)
+                {
+                    break;
+                }
+                j += 1;
+                continue;
             }
 
             if best.as_ref().is_none_or(|&(_, best_cost, _)| cost <= best_cost) {
                 best = Some((j, cost, attempt));
             }
+            if bp == Breakpoint::Mandatory {
+                break;
+            }
             j += 1;
         }
 
-        let Some((chosen_idx, _, chosen_line)) = best else { break };
+        let (chosen_idx, chosen_line) = match best {
+            Some((idx, _, chosen)) => (idx, chosen),
+            None => match fallback {
+                Some(fb) => fb,
+                None => break,
+            },
+        };
         lines.push(chosen_line);
         start = bps[chosen_idx].0;
         i = chosen_idx + 1;

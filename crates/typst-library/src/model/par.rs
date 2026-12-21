@@ -358,7 +358,7 @@ pub struct ParElem {
     /// breaks for ragged paragraphs may also be worthwhile to improve the
     /// appearance of the text. The `{"best-fit"}` mode picks the lowest-cost
     /// feasible break line-by-line (allowing justification shrinking) without
-    /// backtracking to earlier lines.
+    /// global paragraph backtracking.
     ///
     /// ```example
     /// #set page(width: 207pt)
@@ -630,8 +630,8 @@ pub enum Linebreaks {
     /// Determine the line breaks in a simple first-fit style.
     Simple,
     /// Determine the line breaks greedily line-by-line by picking the
-    /// lowest-cost feasible break for each line without backtracking to
-    /// earlier lines.
+    /// lowest-cost feasible break for each line without global paragraph
+    /// backtracking.
     BestFit,
     /// Optimize the line breaks for the whole paragraph.
     ///
