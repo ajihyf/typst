@@ -210,9 +210,10 @@ fn linebreak_simple<'a>(
 }
 
 /// Performs line breaking in single-line best-fit style. Each line
-/// independently chooses the lowest-cost feasible breakpoint (allowing
-/// justification shrinking up to `min_ratio`) without global backtracking
-/// across earlier lines.
+/// independently chooses the lowest-cost feasible breakpoint up to the first
+/// overfull non-soft-dash candidate (allowing justification shrinking up to
+/// `min_ratio`, matching `linebreak_optimized`'s overfull cut-off) without
+/// global backtracking across earlier lines.
 #[typst_macros::time]
 fn linebreak_best_fit<'a>(
     engine: &Engine,
@@ -220,70 +221,8 @@ fn linebreak_best_fit<'a>(
     width: Abs,
 ) -> Vec<Line<'a>> {
     let metrics = CostMetrics::compute(p);
-    let shrink_scale = (-metrics.min_ratio).max(0.0);
-    let mut neg_events: Vec<(usize, Abs)> = Vec::new();
-    for (range, item) in &p.items {
-        let nat = item.natural_width();
-        if nat < Abs::zero() {
-            neg_events.push((range.end, -nat));
-        }
-        if let Item::Text(shaped) = item {
-            for g in shaped.glyphs.iter() {
-                let (sl, sr) = g.shrinkability();
-                // `raw_ratio` clamps total shrinkability at zero (`max(0, S)`),
-                // and `max(0, S + s) - max(0, S) <= max(0, s)`. Clamp each side
-                // at zero so negative shrinkability (e.g. negative `spacing`)
-                // never understates the effective width reduction.
-                let pos_shrink = sl.max(Em::zero()) + sr.max(Em::zero());
-                let min_adv = (g.x_advance - pos_shrink * shrink_scale).at(g.size);
-                if min_adv < Abs::zero() {
-                    neg_events.push((g.range.end, -min_adv));
-                }
-            }
-        }
-    }
-
     let mut bps = Vec::with_capacity(64);
     breakpoints(p, |end, bp, eaten| bps.push((end, bp, eaten)));
-
-    // For each breakpoint `j`, bound the total negative effective-width
-    // recovery that can still appear up to the next mandatory break. Using a
-    // per-segment suffix bound avoids O(N^2) scanning when a long paragraph
-    // contains a tiny negative spacing item while keeping adjacent
-    // mandatory-delimited segments strictly isolated.
-    let mut rem_neg: Vec<Abs> = Vec::new();
-    if !neg_events.is_empty() {
-        neg_events.sort_unstable_by_key(|&(pos, _)| pos);
-        rem_neg.resize(bps.len(), Abs::zero());
-        let mut seg_start_bp = 0;
-        let mut seg_start_byte = 0;
-        while seg_start_bp < bps.len() {
-            let mut seg_end_bp = seg_start_bp;
-            while seg_end_bp + 1 < bps.len() && bps[seg_end_bp].1 != Breakpoint::Mandatory
-            {
-                seg_end_bp += 1;
-            }
-            let seg_end_byte = bps[seg_end_bp].0;
-            let seg_lo_ev = neg_events.partition_point(|&(pos, _)| pos < seg_start_byte);
-            let mut ev_idx = neg_events.partition_point(|&(pos, _)| pos <= seg_end_byte);
-            let mut acc = Abs::zero();
-            for j in (seg_start_bp..seg_end_bp).rev() {
-                let (end, bp, _) = bps[j];
-                // Trim strictly within this segment so a leading whitespace or
-                // default-ignorable breakpoint after a mandatory break cannot
-                // reach back across the mandatory break into an earlier segment.
-                let trimmed_end =
-                    bp.trim(seg_start_byte, &p.text[seg_start_byte..end]).layout;
-                while ev_idx > seg_lo_ev && neg_events[ev_idx - 1].0 >= trimmed_end {
-                    ev_idx -= 1;
-                    acc += neg_events[ev_idx].1;
-                }
-                rem_neg[j] = acc;
-            }
-            seg_start_byte = seg_end_byte;
-            seg_start_bp = seg_end_bp + 1;
-        }
-    }
 
     let empty = Line::empty();
     let mut lines = Vec::with_capacity(16);
@@ -304,31 +243,11 @@ fn linebreak_best_fit<'a>(
                 ratio_and_cost(p, &metrics, width, pred, &attempt, bp, unbreakable);
 
             if ratio < metrics.min_ratio {
-                let effective_min_width = attempt.width
-                    - attempt.shrinkability().max(Abs::zero()) * shrink_scale;
                 let has_soft_dash = attempt.dash == Some(Dash::Soft);
-                // Bound recovery solely from `attempt`'s own trailing glyph
-                // (whose adjustability was zeroed at line end) plus local
-                // boundary reshaping/kerning, so huge glyphs elsewhere in the
-                // paragraph never widen earlier lines' scans.
-                let tail_recovery = attempt
-                    .items
-                    .trailing_text()
-                    .and_then(|shaped| {
-                        shaped.glyphs.last().map(|g| {
-                            (g.x_advance.max(Em::zero()) * shrink_scale).at(g.size)
-                                + g.size * 0.5
-                        })
-                    })
-                    .unwrap_or_default();
                 if unbreakable {
                     fallback = Some((j, attempt));
                 }
-                let rem = rem_neg.get(j).copied().unwrap_or_default();
-                if bp == Breakpoint::Mandatory
-                    || (!has_soft_dash
-                        && effective_min_width > width + tail_recovery + rem)
-                {
+                if bp == Breakpoint::Mandatory || !has_soft_dash {
                     break;
                 }
                 j += 1;
