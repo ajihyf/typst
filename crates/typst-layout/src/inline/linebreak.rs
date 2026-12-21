@@ -221,17 +221,19 @@ fn linebreak_best_fit<'a>(
 ) -> Vec<Line<'a>> {
     let metrics = CostMetrics::compute(p);
     let shrink_scale = (-metrics.min_ratio).max(0.0);
-    let mut has_non_monotonic = false;
+    let mut neg_events: Vec<(usize, Abs)> = Vec::new();
     let mut max_recovery = Abs::zero();
-    for (_, item) in &p.items {
-        if item.natural_width() < Abs::zero() {
-            has_non_monotonic = true;
+    for (range, item) in &p.items {
+        let nat = item.natural_width();
+        if nat < Abs::zero() {
+            neg_events.push((range.end, -nat));
         }
         if let Item::Text(shaped) = item {
             for g in shaped.glyphs.iter() {
                 let (sl, sr) = g.shrinkability();
-                if g.x_advance - (sl + sr) * shrink_scale < Em::zero() {
-                    has_non_monotonic = true;
+                let min_adv = (g.x_advance - (sl + sr) * shrink_scale).at(g.size);
+                if min_adv < Abs::zero() {
+                    neg_events.push((g.range.end, -min_adv));
                 }
                 let recovery = (sr * shrink_scale + Em::new(0.5)).at(g.size);
                 if recovery > max_recovery {
@@ -243,6 +245,35 @@ fn linebreak_best_fit<'a>(
 
     let mut bps = Vec::with_capacity(64);
     breakpoints(p, |end, bp, eaten| bps.push((end, bp, eaten)));
+
+    // For each breakpoint `j`, bound the total negative effective-width
+    // recovery that can still appear up to the next mandatory break. Using a
+    // suffix bound avoids O(N^2) scanning when a long paragraph contains a
+    // tiny negative spacing item while still finding every recoverable break.
+    let mut rem_neg: Vec<Abs> = Vec::new();
+    if !neg_events.is_empty() {
+        neg_events.sort_unstable_by_key(|&(pos, _)| pos);
+        rem_neg.resize(bps.len(), Abs::zero());
+        let mut ev_idx = neg_events.len();
+        let mut acc = Abs::zero();
+        for j in (0..bps.len()).rev() {
+            let (end, bp, _) = bps[j];
+            if bp == Breakpoint::Mandatory {
+                while ev_idx > 0 && neg_events[ev_idx - 1].0 > end {
+                    ev_idx -= 1;
+                }
+                acc = Abs::zero();
+            } else {
+                // Include events ending at `end` because trailing weak spacing
+                // or trimmed spaces can be untrimmed by a later breakpoint.
+                while ev_idx > 0 && neg_events[ev_idx - 1].0 >= end {
+                    ev_idx -= 1;
+                    acc += neg_events[ev_idx].1;
+                }
+            }
+            rem_neg[j] = acc;
+        }
+    }
 
     let empty = Line::empty();
     let mut lines = Vec::with_capacity(16);
@@ -269,10 +300,10 @@ fn linebreak_best_fit<'a>(
                 if unbreakable {
                     fallback = Some((j, attempt));
                 }
+                let rem = rem_neg.get(j).copied().unwrap_or_default();
                 if bp == Breakpoint::Mandatory
-                    || (!has_non_monotonic
-                        && !has_soft_dash
-                        && effective_min_width > width + max_recovery)
+                    || (!has_soft_dash
+                        && effective_min_width > width + max_recovery + rem)
                 {
                     break;
                 }
