@@ -2825,11 +2825,11 @@ mod tests {
         }
     }
 
-    fn build_shaped_frame(world: &TestWorld, text: &str, styles: &Styles) -> Frame {
+    fn with_engine<R>(world: &TestWorld, f: impl FnOnce(&mut Engine) -> R) -> R {
         let introspector = EmptyIntrospector;
         let traced = Traced::default();
         let mut sink = Sink::new();
-        let engine = Engine {
+        let mut engine = Engine {
             world: (world as &dyn World).track(),
             introspector: Protected::new(
                 (&introspector as &dyn typst_library::introspection::Introspector)
@@ -2840,10 +2840,16 @@ mod tests {
             route: Route::default(),
             library: world.library(),
         };
-        let chain = StyleChain::new(styles);
-        let shaped = shape(&engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
-        let spans = SpanMapper::new();
-        shaped.build(&engine, text, &spans, &[], 0.0, Abs::zero(), None, 0, None)
+        f(&mut engine)
+    }
+
+    fn build_shaped_frame(world: &TestWorld, text: &str, styles: &Styles) -> Frame {
+        with_engine(world, |engine| {
+            let chain = StyleChain::new(styles);
+            let shaped = shape(engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
+            let spans = SpanMapper::new();
+            shaped.build(engine, text, &spans, &[], 0.0, Abs::zero(), None, 0, None)
+        })
     }
 
     fn collect_text_and_shapes(
@@ -3198,25 +3204,19 @@ mod tests {
     }
 
     #[test]
-    fn editor_metadata_clusters_tile_advance_cells_without_x_offset_shift() {
-        use typst_library::text::TextSize;
+    fn editor_metadata_clusters_tile_advance_cells_and_coalesce_across_runs() {
+        use typst_library::introspection::Locator;
+        use typst_library::layout::FixedAlignment;
+        use typst_library::model::{JustificationLimits, Linebreaks};
+        use typst_library::text::{Costs, TextSize};
+        use typst_syntax::Span;
 
-        let world = TestWorld::with_editor_metadata();
-        let introspector = EmptyIntrospector;
-        let traced = Traced::default();
-        let mut sink = Sink::new();
-        let engine = Engine {
-            world: (&world as &dyn World).track(),
-            introspector: Protected::new(
-                (&introspector as &dyn typst_library::introspection::Introspector)
-                    .track(),
-            ),
-            traced: traced.track(),
-            sink: sink.track_mut(),
-            route: Route::default(),
-            library: world.library(),
+        use crate::inline::line::LogicalIndex;
+        use crate::inline::{
+            CollectedLinebreak, Config, Item, Line as InlineLine, Preparation, commit,
         };
 
+        let world = TestWorld::with_editor_metadata();
         let mut styles = Styles::new();
         styles.set(
             TextElem::font,
@@ -3226,109 +3226,126 @@ mod tests {
         let chain = StyleChain::new(&styles);
         let spans = SpanMapper::new();
 
-        let assert_tiled = |label: &str, frame: &Frame| {
-            let meta = frame.text_run_meta().expect("text_run_meta");
-            assert!(!meta.clusters.is_empty(), "{label}: empty clusters");
-            assert!(
-                meta.clusters[0].x.to_pt().abs() < 1e-6,
-                "{label}: first cluster x must be 0, got {:?}",
-                meta.clusters[0].x
-            );
-            for pair in meta.clusters.windows(2) {
-                let gap = (pair[1].x - (pair[0].x + pair[0].width)).to_pt();
-                assert!(
-                    gap.abs() < 1e-6,
-                    "{label}: gap/overlap {gap}pt between {:?} and {:?}",
-                    pair[0],
-                    pair[1]
+        type MutateFn = fn(&mut [ShapedGlyph]);
+        let cases: &[(&str, &str, &[usize], f64, usize, MutateFn)] = &[
+            ("positive-x-offset", "abcd", &[], 0.0, 4, |gs| {
+                gs[1].x_offset += Em::new(0.25);
+                gs[1].x_advance += Em::new(0.25);
+            }),
+            ("negative-shrink-left", "abcd", &[], 0.0, 4, |gs| {
+                gs[0].x_advance = Em::one();
+                gs[0].adjustability.shrinkability.0 = Em::new(0.5);
+                gs[0].shrink_left(Em::new(0.5));
+            }),
+            ("negative-justification-left", "abcd", &[], -0.5, 4, |gs| {
+                gs[1].x_advance = Em::one();
+                gs[1].adjustability.shrinkability.0 = Em::new(0.5);
+            }),
+            ("gpos-and-script-x-offset", "q\u{0301}b", &[0, 3, 4], 0.0, 2, |gs| {
+                assert_eq!(gs.len(), 3, "expected decomposed q + combining acute + b");
+                assert_eq!(gs[1].range, gs[0].range);
+                gs[0].x_offset = Em::new(0.15);
+                gs[1].x_offset = Em::new(-0.35);
+            }),
+            ("intra-run-coalesce", "ab", &[0, 2], 0.0, 1, |gs| {
+                gs[0].x_offset = Em::new(-0.4);
+            }),
+        ];
+
+        with_engine(&world, |engine| {
+            for &(label, text, bounds, ratio, expected_len, mutate) in cases {
+                let mut shaped =
+                    shape(engine, 0, text, chain, Dir::LTR, Lang::ENGLISH, None);
+                mutate(shaped.glyphs.to_mut());
+                let frame = shaped.build(
+                    engine,
+                    text,
+                    &spans,
+                    bounds,
+                    ratio,
+                    Abs::zero(),
+                    None,
+                    0,
+                    None,
                 );
+                let meta = frame.text_run_meta().expect("text_run_meta");
+                assert_eq!(meta.clusters.len(), expected_len, "{label}: cluster count");
+                assert!(meta.clusters[0].x.to_pt().abs() < 1e-6, "{label}: x0 != 0");
+                for c in &meta.clusters {
+                    assert!(c.width > Abs::zero(), "{label}: non-positive width {c:?}");
+                }
+                for pair in meta.clusters.windows(2) {
+                    let gap = (pair[1].x - (pair[0].x + pair[0].width)).to_pt();
+                    assert!(gap.abs() < 1e-6, "{label}: gap {gap}pt between {pair:?}");
+                }
+                let last = meta.clusters.last().unwrap();
+                assert!(((last.x + last.width) - frame.width()).to_pt().abs() < 1e-6);
             }
-            let last = meta.clusters.last().unwrap();
-            let tail_err = ((last.x + last.width) - frame.width()).to_pt();
-            assert!(
-                tail_err.abs() < 1e-6,
-                "{label}: last cluster right edge {:?} != frame width {:?}",
-                last.x + last.width,
-                frame.width()
-            );
-        };
 
-        // 1) Positive x_offset (models `cjk-latin-spacing: auto` Case 2: +0.25em offset & advance).
-        let mut pos_off = shape(&engine, 0, "abcd", chain, Dir::LTR, Lang::ENGLISH, None);
-        {
-            let g = &mut pos_off.glyphs.to_mut()[1];
-            g.x_offset += Em::new(0.25);
-            g.x_advance += Em::new(0.25);
-        }
-        let pos_frame =
-            pos_off.build(&engine, "abcd", &spans, &[], 0.0, Abs::zero(), None, 0, None);
-        assert_tiled("positive-x-offset", &pos_frame);
-
-        // 2) Negative x_offset via `shrink_left` (models line-start / consecutive `《` compression).
-        let mut neg_off = shape(&engine, 0, "abcd", chain, Dir::LTR, Lang::ENGLISH, None);
-        {
-            let g = &mut neg_off.glyphs.to_mut()[0];
-            g.adjustability.shrinkability.0 = Em::new(0.5);
-            g.shrink_left(Em::new(0.5));
-        }
-        let neg_frame =
-            neg_off.build(&engine, "abcd", &spans, &[], 0.0, Abs::zero(), None, 0, None);
-        assert_tiled("negative-shrink-left", &neg_frame);
-
-        // 3) Negative `justification_left` (models justified CJK right-aligned punctuation compression).
-        let mut just = shape(&engine, 0, "abcd", chain, Dir::LTR, Lang::ENGLISH, None);
-        just.glyphs.to_mut()[1].adjustability.shrinkability.0 = Em::new(0.5);
-        let just_frame =
-            just.build(&engine, "abcd", &spans, &[], -0.5, Abs::zero(), None, 0, None);
-        assert_tiled("negative-justification-left", &just_frame);
-
-        // 4) Intra-run `merge_cluster_into` when a shifted first cluster coalesces with a
-        //    positive-width second cluster in the same grapheme (`|x_offset| > 0.25pt`).
-        let mut coalesced = shape(&engine, 0, "ab", chain, Dir::LTR, Lang::ENGLISH, None);
-        coalesced.glyphs.to_mut()[0].x_offset = Em::new(-0.4);
-        let coal_frame = coalesced.build(
-            &engine,
-            "ab",
-            &spans,
-            &[0, 2],
-            0.0,
-            Abs::zero(),
-            None,
-            0,
-            None,
-        );
-        let coal_meta = coal_frame.text_run_meta().expect("coalesced meta");
-        assert_eq!(coal_meta.clusters.len(), 1);
-        assert!(coal_meta.clusters[0].x.to_pt().abs() < 1e-6);
-        assert!(
-            (coal_meta.clusters[0].width - coal_frame.width()).to_pt().abs() < 1e-6,
-            "coalesced cluster width {:?} must cover full advance width {:?}",
-            coal_meta.clusters[0].width,
-            coal_frame.width()
-        );
-
-        // 5) Non-zero base `x_offset` (e.g. `script_compensation` / GPOS XPlacement) paired
-        //    with a zero-advance negatively offset combining mark stays anchored at advance cell.
-        let mut gpos =
-            shape(&engine, 0, "q\u{0301}b", chain, Dir::LTR, Lang::ENGLISH, None);
-        {
-            let gs = gpos.glyphs.to_mut();
-            assert_eq!(gs.len(), 3, "expected decomposed q + combining acute + b");
-            assert_eq!(gs[1].range, gs[0].range);
-            gs[0].x_offset = Em::new(0.15);
-            gs[1].x_offset = Em::new(-0.35);
-        }
-        let gpos_frame = gpos.build(
-            &engine,
-            "q\u{0301}b",
-            &spans,
-            &[0, 3, 4],
-            0.0,
-            Abs::zero(),
-            None,
-            0,
-            None,
-        );
-        assert_tiled("gpos-and-script-x-offset", &gpos_frame);
+            // Cross-run `coalesce_line_text_runs` (`x_delta > 0`) and `LinebreakAnchor.x`
+            // alignment when opposing `x_offset` shifts exceed `merge_cluster_into`'s 0.25pt tol.
+            let full_text = "ab";
+            let mut run0 =
+                shape(engine, 0, &full_text[0..1], chain, Dir::LTR, Lang::ENGLISH, None);
+            let mut run1 =
+                shape(engine, 1, &full_text[1..2], chain, Dir::LTR, Lang::ENGLISH, None);
+            run0.glyphs.to_mut()[0].x_offset = Em::new(-0.4);
+            run1.glyphs.to_mut()[0].x_offset = Em::new(0.4);
+            let total_w = run0.width() + run1.width();
+            let mut line = InlineLine::empty();
+            line.width = total_w;
+            line.linebreak = Some(0);
+            line.items.push(Item::Text(run0), LogicalIndex::from_item_index(0));
+            line.items.push(Item::Text(run1), LogicalIndex::from_item_index(1));
+            let config = Config {
+                justify: false,
+                linebreaks: Linebreaks::Simple,
+                first_line_indent: Abs::zero(),
+                hanging_indent: Abs::zero(),
+                align: FixedAlignment::Start,
+                font_size: Abs::pt(12.0),
+                dir: Dir::LTR,
+                hyphenate: None,
+                lang: Some(Lang::ENGLISH),
+                fallback: true,
+                cjk_latin_spacing: false,
+                costs: Costs::default(),
+                justification_limits: JustificationLimits::default(),
+                numbering_marker: None,
+            };
+            let prep = Preparation {
+                text: full_text,
+                config: &config,
+                bidi: None,
+                items: Vec::new(),
+                indices: Vec::new(),
+                spans: SpanMapper::new(),
+                linebreaks: vec![CollectedLinebreak {
+                    offset: 2,
+                    span: Span::detached(),
+                    styles: chain,
+                }],
+                grapheme_boundaries: vec![0, 2],
+            };
+            let mut locator = Locator::root().split();
+            let committed =
+                commit(engine, &prep, &line, total_w, Abs::pt(200.0), &mut locator)
+                    .unwrap();
+            let run_metas: Vec<&TextRunMetadata> = committed
+                .items()
+                .filter_map(|(_, item)| match item {
+                    FrameItem::Group(g) => g.frame.text_run_meta(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(run_metas.len(), 2);
+            assert_eq!(run_metas[0].clusters.len(), 1);
+            assert!(run_metas[1].clusters.is_empty(), "second run must be absorbed");
+            let merged = &run_metas[0].clusters[0];
+            assert!(merged.x.to_pt().abs() < 1e-6);
+            assert!((merged.width - total_w).to_pt().abs() < 1e-6);
+            let lb = committed.line_meta().and_then(|m| m.linebreak).expect("linebreak");
+            assert!(((merged.x + merged.width) - lb.x).to_pt().abs() < 1e-6);
+        });
     }
 }

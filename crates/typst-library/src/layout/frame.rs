@@ -151,8 +151,8 @@ pub struct ShapedCluster {
     pub text: EcoString,
     /// Horizontal start of the cluster's advance cell relative to the frame's
     /// left edge (excluding glyph-level `x_offset` / `justification_left` ink
-    /// shifts so adjacent clusters tile `[0, frame.width()]` without gaps or
-    /// overlaps).
+    /// shifts; prior to any `Frame::translate*` or cross-run coalescing,
+    /// clusters tile `[0, frame.width()]` without gaps or overlaps).
     pub x: Abs,
     /// Baseline Y coordinate of the cluster relative to the frame's top edge.
     pub baseline: Abs,
