@@ -149,8 +149,10 @@ pub struct ShapedCluster {
     pub spans: EcoVec<ClusterSpan>,
     /// Original UTF-8 text slice covered by this cluster.
     pub text: EcoString,
-    /// Horizontal anchor of the cluster's visual cell relative to the frame's
-    /// left edge.
+    /// Horizontal start of the cluster's advance cell relative to the frame's
+    /// left edge (excluding glyph-level `x_offset` / `justification_left` ink
+    /// shifts so adjacent clusters tile `[0, frame.width()]` without gaps or
+    /// overlaps).
     pub x: Abs,
     /// Baseline Y coordinate of the cluster relative to the frame's top edge.
     pub baseline: Abs,
