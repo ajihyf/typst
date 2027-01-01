@@ -19,6 +19,7 @@ use std::ops::{Add, AddAssign, ControlFlow};
 use comemo::Tracked;
 use ecow::{EcoString, eco_format};
 use serde::{Serialize, Serializer};
+use smallvec::SmallVec;
 
 use typst_syntax::Span;
 use typst_utils::singleton;
@@ -239,8 +240,20 @@ impl Content {
 
     /// Resolve all fields with the styles and save them in-place.
     pub fn materialize(&mut self, styles: StyleChain) {
-        for id in 0..self.elem().vtable().fields.len() as u8 {
-            self.0.handle_mut().field(id).unwrap().materialize(styles);
+        let elem = self.elem();
+        let fields = elem.vtable().fields;
+        if !fields.iter().any(|field| field.settable) {
+            return;
+        }
+
+        // Most properties in a deep chain belong to other elements. Filter
+        // them once while preserving the original, innermost-first ordering.
+        let properties: SmallVec<[&Property; 8]> =
+            styles.properties().filter(|property| property.is_of(elem)).collect();
+        for (id, field) in fields.iter().enumerate() {
+            if field.settable {
+                self.0.handle_mut().field(id as u8).unwrap().materialize(&properties);
+            }
         }
     }
 

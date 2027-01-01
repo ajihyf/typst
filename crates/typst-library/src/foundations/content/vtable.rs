@@ -46,7 +46,7 @@ use crate::diag::SourceResult;
 use crate::engine::Engine;
 use crate::foundations::{
     Args, CastInfo, Construct, Content, LazyElementStore, NativeElement, NativeScope,
-    Packed, Repr, Scope, Set, StyleChain, Styles, Value,
+    Packed, Property, Repr, Scope, Set, StyleChain, Styles, Value,
 };
 use crate::text::{Lang, LocalName, Region};
 
@@ -348,7 +348,7 @@ pub struct FieldVtable<T: 'static = RawContent> {
     pub(super) get_from_styles: fn(StyleChain) -> Option<Value>,
     /// Sets the field from the styles if it is currently unset. (Or merges
     /// with the style data in case of a `Fold` field).
-    pub(super) materialize: unsafe fn(elem: &mut T, styles: StyleChain),
+    pub(super) materialize: unsafe fn(elem: &mut T, properties: &[&Property]),
     /// Compares the field for equality.
     pub(super) eq: unsafe fn(a: &T, b: &T) -> bool,
 }
@@ -375,9 +375,9 @@ impl FieldHandle<&RawContent> {
 
 impl FieldHandle<&mut RawContent> {
     /// See [`FieldVtable::materialize`].
-    pub fn materialize(&mut self, styles: StyleChain) {
+    pub fn materialize(&mut self, properties: &[&Property]) {
         // Safety: `Handle` has the invariant that the vtable is matching.
-        unsafe { (self.1.materialize)(self.0, styles) }
+        unsafe { (self.1.materialize)(self.0, properties) }
     }
 }
 

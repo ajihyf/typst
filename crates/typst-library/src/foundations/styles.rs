@@ -357,6 +357,25 @@ impl Property {
         self.elem == elem
     }
 
+    /// Resolve a field from properties supplied in innermost-first order.
+    pub(super) fn resolve<'a, E: SettableProperty<I>, const I: u8>(
+        properties: impl Iterator<Item = &'a Self>,
+    ) -> E::Type {
+        let mut values = properties
+            .filter(|p| p.is(E::ELEM, I))
+            .map(|p| p.value.downcast::<E::Type>(E::ELEM, I).clone());
+        if let Some(fold) = E::FOLD {
+            let default = E::default();
+            if let Some(value) = values.reduce(fold) {
+                fold(value, default)
+            } else {
+                default
+            }
+        } else {
+            values.next().unwrap_or_else(E::default)
+        }
+    }
+
     /// Turn this property into prehashed style.
     pub fn wrap(self) -> LazyHash<Style> {
         Style::Property(self).wrap()
@@ -601,13 +620,7 @@ impl<'a> StyleChain<'a> {
     where
         E: SettableProperty<I>,
     {
-        if let Some(fold) = E::FOLD {
-            self.get_folded::<E::Type>(E::ELEM, I, fold, E::default())
-        } else {
-            self.get_unfolded::<E::Type>(E::ELEM, I)
-                .cloned()
-                .unwrap_or_else(E::default)
-        }
+        Property::resolve::<E, I>(self.properties())
     }
 
     /// Retrieves a reference to the value of the given field from the style
@@ -618,7 +631,10 @@ impl<'a> StyleChain<'a> {
     where
         E: RefableProperty<I>,
     {
-        self.get_unfolded(E::ELEM, I).unwrap_or_else(|| E::default_ref())
+        self.properties()
+            .find(|p| p.is(E::ELEM, I))
+            .map(|p| p.value.downcast(E::ELEM, I))
+            .unwrap_or_else(|| E::default_ref())
     }
 
     /// Retrieves the value and then immediately [resolves](Resolve) it.
@@ -635,45 +651,12 @@ impl<'a> StyleChain<'a> {
 
     /// Whether there is a style for the given field of the given element.
     pub fn has<E: NativeElement, const I: u8>(&self, _: Field<E, I>) -> bool {
-        let elem = E::ELEM;
-        self.entries()
-            .filter_map(|style| style.property())
-            .any(|property| property.is_of(elem) && property.id == I)
+        self.properties().any(|p| p.is(E::ELEM, I))
     }
 
-    /// Retrieves a reference to a field, also taking into account the
-    /// instance's value if any.
-    fn get_unfolded<T: 'static>(self, func: Element, id: u8) -> Option<&'a T> {
-        self.find(func, id).map(|block| block.downcast(func, id))
-    }
-
-    /// Retrieves a reference to a field, also taking into account the
-    /// instance's value if any.
-    fn get_folded<T: 'static + Clone>(
-        self,
-        func: Element,
-        id: u8,
-        fold: fn(T, T) -> T,
-        default: T,
-    ) -> T {
-        let iter = self
-            .properties(func, id)
-            .map(|block| block.downcast::<T>(func, id).clone());
-
-        if let Some(folded) = iter.reduce(fold) { fold(folded, default) } else { default }
-    }
-
-    /// Iterate over all values for the given property in the chain.
-    fn find(self, func: Element, id: u8) -> Option<&'a Block> {
-        self.properties(func, id).next()
-    }
-
-    /// Iterate over all values for the given property in the chain.
-    fn properties(self, func: Element, id: u8) -> impl Iterator<Item = &'a Block> {
-        self.entries()
-            .filter_map(|style| style.property())
-            .filter(move |property| property.is(func, id))
-            .map(|property| &property.value)
+    /// Iterate over the properties of the chain, innermost first.
+    pub(super) fn properties(self) -> impl Iterator<Item = &'a Property> {
+        self.entries().filter_map(|style| style.property())
     }
 
     /// Make the given chainable the first link of this chain.

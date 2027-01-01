@@ -2161,6 +2161,16 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
         assert_eq!(metadata_strings(&doc3), vec!["ch1:3", "ch2:2", "ch3:2"]);
         assert!(std::ptr::eq(p2_v1, page_inner_ptr(&doc3.pages()[1].frame)));
         assert!(std::ptr::eq(p3_v1, page_inner_ptr(&doc3.pages()[2].frame)));
+
+        // Indexing only the last page must rebase its cached tags, even
+        // though the frame and the locations within it are identical.
+        let markers = doc3.introspector().query(&MetadataElem::ELEM.select());
+        let last = markers.last().unwrap().location().unwrap();
+        let before = doc3.introspector().position(last).unwrap();
+        let subset = typst_layout::PagedIntrospector::new(&doc3.pages()[2..]);
+        let after = subset.position(last).unwrap();
+        assert_eq!((before.page.get(), after.page.get()), (3, 1));
+        assert_eq!(before.point, after.point);
     }
 
     #[test]

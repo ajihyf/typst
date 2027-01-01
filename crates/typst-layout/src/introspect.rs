@@ -8,7 +8,7 @@ use typst_library::diag::StrResult;
 use typst_library::foundations::{Content, Label, Selector};
 use typst_library::introspection::{
     Counter, CounterQueryUpdates, CounterState, DocumentPosition, ElementIntrospector,
-    ElementIntrospectorBuilder, Introspector, Location, PagedPosition,
+    ElementIntrospectorBuilder, Introspector, Location, PagedPosition, Tag,
 };
 use typst_library::layout::{Frame, FrameItem, Point, Transform};
 use typst_library::model::{Destination, Numbering};
@@ -36,7 +36,8 @@ impl PagedIntrospector {
     /// Creates an introspector for a paged document.
     #[typst_macros::time(name = "introspect pages")]
     pub fn new(pages: &[Page]) -> PagedIntrospector {
-        let mut builder = PagedIntrospectorBuilder::default();
+        let mut elements = ElementIntrospectorBuilder::new();
+        let mut frame_link_targets = FxHashSet::default();
         let mut page_numberings = Vec::with_capacity(pages.len());
         let mut page_supplements = Vec::with_capacity(pages.len());
 
@@ -45,16 +46,28 @@ impl PagedIntrospector {
             let nr = NonZeroUsize::new(1 + i).unwrap();
             page_numberings.push(page.numbering.clone());
             page_supplements.push(page.supplement.clone());
-            builder.discover_frame(&page.frame, Transform::identity(), &mut |point| {
-                PagedPosition { page: nr, point }
-            });
+            for item in page_entries(&page.frame).iter() {
+                match item {
+                    Entry::Tag(tag, point) => {
+                        elements
+                            .discover_tag(tag, PagedPosition { page: nr, point: *point });
+                    }
+                    Entry::StartInsertion => elements.start_insertion(),
+                    Entry::EndInsertion(parent) => elements.end_insertion(*parent),
+                    Entry::Link(loc) => {
+                        frame_link_targets.insert(*loc);
+                    }
+                }
+            }
         }
 
-        builder.finish(
-            NonZeroUsize::new(pages.len()).unwrap_or(NonZeroUsize::ONE),
+        Self {
+            elements: elements.finalize(),
+            frame_link_targets,
+            pages: NonZeroUsize::new(pages.len()).unwrap_or(NonZeroUsize::ONE),
             page_numberings,
             page_supplements,
-        )
+        }
     }
 
     /// Resolves the position of the location in the pages.
@@ -158,64 +171,54 @@ impl Debug for PagedIntrospector {
     }
 }
 
-/// Builds the introspector.
-#[derive(Default)]
-struct PagedIntrospectorBuilder {
-    elements: ElementIntrospectorBuilder<PagedPosition>,
-    frame_link_targets: FxHashSet<Location>,
+/// Page-local discoveries in traversal order. A cached page may move, so the
+/// absolute page number and cross-page insertion order are resolved above.
+#[derive(Clone)]
+enum Entry {
+    Tag(Tag, Point),
+    StartInsertion,
+    EndInsertion(Location),
+    Link(Location),
 }
 
-impl PagedIntrospectorBuilder {
-    /// Build a complete introspector with all acceleration structures from a
-    /// list of top-level pairs.
-    fn finish(
-        self,
-        pages: NonZeroUsize,
-        page_numberings: Vec<Option<Numbering>>,
-        page_supplements: Vec<Content>,
-    ) -> PagedIntrospector {
-        PagedIntrospector {
-            elements: self.elements.finalize(),
-            frame_link_targets: self.frame_link_targets,
-            pages,
-            page_numberings,
-            page_supplements,
-        }
-    }
+#[comemo::memoize]
+fn page_entries(frame: &Frame) -> EcoVec<Entry> {
+    let mut entries = EcoVec::new();
+    discover_frame(frame, Transform::identity(), &mut entries);
+    entries
+}
 
-    /// Discovers introspectibles in a frame.
-    fn discover_frame<F>(&mut self, frame: &Frame, ts: Transform, to_pos: &mut F)
-    where
-        F: FnMut(Point) -> PagedPosition,
-    {
-        for (pos, item) in frame.items() {
-            match item {
-                FrameItem::Tag(tag) => {
-                    self.elements.discover_tag(tag, to_pos(pos.transform(ts)));
+fn discover_frame(frame: &Frame, ts: Transform, entries: &mut EcoVec<Entry>) {
+    for (pos, item) in frame.items() {
+        match item {
+            FrameItem::Tag(tag) => {
+                let (Tag::Start(_, flags) | Tag::End(_, _, flags)) = tag;
+                if flags.introspectable {
+                    entries.push(Entry::Tag(tag.clone(), pos.transform(ts)));
                 }
-                FrameItem::Group(group) => {
-                    if !group.frame.has_tags_or_links() {
-                        continue;
-                    }
-                    let ts = ts
-                        .pre_concat(Transform::translate(pos.x, pos.y))
-                        .pre_concat(group.transform);
-
-                    if let Some(parent) = group.parent {
-                        self.elements.start_insertion();
-                        self.discover_frame(&group.frame, ts, to_pos);
-                        self.elements.end_insertion(parent.location);
-                    } else {
-                        self.discover_frame(&group.frame, ts, to_pos);
-                    }
-                }
-                FrameItem::Link(dest, _) => {
-                    if let Destination::Location(loc) = dest {
-                        self.frame_link_targets.insert(*loc);
-                    }
-                }
-                FrameItem::Text(..) | FrameItem::Shape(..) | FrameItem::Image(..) => {}
             }
+            FrameItem::Group(group) => {
+                if !group.frame.has_tags_or_links() {
+                    continue;
+                }
+                let ts = ts
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                if group.parent.is_some() {
+                    entries.push(Entry::StartInsertion);
+                }
+                discover_frame(&group.frame, ts, entries);
+                if let Some(parent) = group.parent {
+                    entries.push(Entry::EndInsertion(parent.location));
+                }
+            }
+            FrameItem::Link(Destination::Location(loc), _) => {
+                entries.push(Entry::Link(*loc));
+            }
+            FrameItem::Text(..)
+            | FrameItem::Shape(..)
+            | FrameItem::Image(..)
+            | FrameItem::Link(..) => {}
         }
     }
 }

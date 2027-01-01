@@ -311,9 +311,10 @@ impl<E: SettableField<I>, const I: u8> SettableFieldData<E, I> {
             get_from_styles: |styles| {
                 Some(styles.get_cloned::<E, I>(Field::new()).into_value())
             },
-            materialize: |elem, styles| {
+            materialize: |elem, properties| {
                 if !(E::FIELD.get)(elem).is_set() {
-                    (E::FIELD.get_mut)(elem).set(styles.get_cloned::<E, I>(Field::new()));
+                    let value = Property::resolve::<E, I>(properties.iter().copied());
+                    (E::FIELD.get_mut)(elem).set(value);
                 }
             },
             eq: |a, b| (E::FIELD.get)(a).as_option() == (E::FIELD.get)(b).as_option(),
