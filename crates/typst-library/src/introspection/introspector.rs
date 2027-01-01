@@ -14,7 +14,8 @@ use typst_utils::{LazyHash, NonZeroExt, singleton};
 use crate::diag::{StrResult, bail};
 use crate::foundations::{Content, Label, Repr, Selector};
 use crate::introspection::{
-    Count, CounterQueryUpdates, CounterUpdate, DocumentPosition, Location, Tag,
+    Count, CounterQueryUpdates, CounterState, CounterUpdate, DocumentPosition, Location,
+    Tag,
 };
 use crate::model::Numbering;
 
@@ -54,6 +55,18 @@ pub trait Introspector: Send + Sync {
     /// and locations so edits to unrelated content do not invalidate counter
     /// memoization.
     fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates;
+
+    /// Track just the value of a non-page counter at this location. Changes
+    /// before a reset or after the location need not invalidate its page run.
+    /// Return `None` if the target cannot project the value or any update
+    /// needs the evaluation engine.
+    fn query_counter_at(
+        &self,
+        _selector: &Selector,
+        _end: Location,
+    ) -> Option<CounterState> {
+        None
+    }
 
     /// Checks how many times a label exists.
     fn label_count(&self, label: Label) -> usize;
@@ -131,6 +144,10 @@ impl Introspector for EmptyIntrospector {
         0
     }
 
+    fn query_counter_at(&self, _: &Selector, _: Location) -> Option<CounterState> {
+        Some(CounterState::init(false))
+    }
+
     fn query_counter_updates(&self, _: &Selector) -> CounterQueryUpdates {
         singleton!(CounterQueryUpdates, Arc::new(LazyHash::new(EcoVec::new()))).clone()
     }
@@ -204,6 +221,15 @@ pub struct ElementIntrospector<P> {
     /// across cached page runs reuse both the projected vector and its lazy
     /// hash in O(1).
     counter_queries: QueryCache<CounterQueryUpdates>,
+    /// Non-page counter values in document order, or `None` for function updates.
+    counter_states: QueryCache<Option<EcoVec<(usize, CounterState)>>>,
+}
+
+fn counter_update(elem: &Content) -> Option<CounterUpdate> {
+    match elem.with::<dyn Count>() {
+        Some(countable) => countable.update(),
+        None => Some(CounterUpdate::Step(NonZeroUsize::ONE)),
+    }
 }
 
 impl<P> ElementIntrospector<P> {
@@ -421,6 +447,37 @@ impl<P> ElementIntrospector<P> {
         }
     }
 
+    /// Build the non-page counter's prefix states once per selector, then look
+    /// up each value in O(log N). A function anywhere in the sequence, even
+    /// after `end`, needs normal evaluation to preserve its diagnostics.
+    pub fn query_counter_at(
+        &self,
+        selector: &Selector,
+        end: Location,
+    ) -> Option<CounterState> {
+        let key = typst_utils::hash128(selector);
+        let states = if let Some(output) = self.counter_states.get(key) {
+            output
+        } else {
+            let mut state = CounterState::init(false);
+            let states = self
+                .query(selector)
+                .iter()
+                .map(|elem| {
+                    if let Some(update) = counter_update(elem) {
+                        state.apply_static(update).ok()?;
+                    }
+                    Some((self.elem_index(elem), state.clone()))
+                })
+                .collect::<Option<EcoVec<_>>>();
+            self.counter_states.insert(key, states.clone());
+            states
+        }?;
+        let end = self.loc_index(&end);
+        let n = states.partition_point(|&(idx, _)| idx <= end);
+        Some(if n == 0 { CounterState::init(false) } else { states[n - 1].1.clone() })
+    }
+
     /// Projects all elements matching `selector` into their counter updates,
     /// omitting element bodies and locations.
     ///
@@ -433,14 +490,8 @@ impl<P> ElementIntrospector<P> {
             return output;
         }
 
-        let output = self
-            .query(selector)
-            .iter()
-            .map(|elem| match elem.with::<dyn Count>() {
-                Some(countable) => countable.update(),
-                None => Some(CounterUpdate::Step(NonZeroUsize::ONE)),
-            })
-            .collect::<EcoVec<_>>();
+        let output =
+            self.query(selector).iter().map(counter_update).collect::<EcoVec<_>>();
         let output = Arc::new(LazyHash::new(output));
         self.counter_queries.insert(key, output.clone());
         output
@@ -633,6 +684,7 @@ impl<P> ElementIntrospectorBuilder<P> {
             labels: self.labels,
             queries: QueryCache::default(),
             counter_queries: QueryCache::default(),
+            counter_states: QueryCache::default(),
         }
     }
 

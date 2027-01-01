@@ -2077,9 +2077,9 @@ Ref#footnote(<fn-ref-target>)
 #context metadata("ch1:" + str(counter(footnote).get().first()))
 "#;
         let ch2 = r#"= Chapter 2
-Gamma#footnote[Chapter 2 footnote one.]
+#par[Gamma#footnote[Chapter 2 footnote one.]
 Delta#footnote[Chapter 2 footnote two.]
-#context metadata("ch2:" + str(counter(footnote).get().first()))
+#context metadata("ch2:" + str(counter(footnote).get().first()))]
 "#;
         let ch3 = r#"= Chapter 3
 Silent#[#set footnote(numbering: _ => "");#footnote[Unnumbered ch3 note without reset.]]
@@ -2149,6 +2149,18 @@ Epsilon#footnote[Chapter 3 footnote after unnumbered.]
             "Unnumbered ch3 note without reset.[2]Chapter 3 footnote after unnumbered."
         );
         assert_eq!(metadata_strings(&doc2), vec!["ch1:2", "ch2:2", "ch3:2"]);
+
+        // A new counted note changes the global sequence, but the header
+        // resets numbering before the first note on each later page.
+        world.edit_source(
+            "ch1.typ",
+            "Ref#footnote(<fn-ref-target>)",
+            "Ref#footnote[New.]",
+        );
+        let doc3 = world.compile_paged();
+        assert_eq!(metadata_strings(&doc3), vec!["ch1:3", "ch2:2", "ch3:2"]);
+        assert!(std::ptr::eq(p2_v1, page_inner_ptr(&doc3.pages()[1].frame)));
+        assert!(std::ptr::eq(p3_v1, page_inner_ptr(&doc3.pages()[2].frame)));
     }
 
     #[test]
@@ -2212,6 +2224,14 @@ Ch2#footnote[Single fn2.]
         let s2 = sw.compile_paged();
         assert_eq!(metadata_strings(&s2), vec!["fn:2"]);
         assert!(std::ptr::eq(sp2, page_inner_ptr(&s2.pages()[1].frame)));
+
+        // A function after the last read must still run and report its error.
+        sw.set_source(
+            "main.typ",
+            &format!("{single}#counter(footnote).update(n => panic(\"late update\"))"),
+        );
+        let errors = compile::<PagedDocument>(&sw).output.unwrap_err();
+        assert!(errors.iter().any(|err| err.message.contains("late update")));
     }
 
     #[test]

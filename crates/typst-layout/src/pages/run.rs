@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+
 use comemo::{Track, Tracked, TrackedMut};
 use typst_library::diag::SourceResult;
 use typst_library::engine::{Engine, Route, Sink, Traced};
@@ -67,10 +69,27 @@ pub fn layout_page_run(
         engine.traced,
         TrackedMut::reborrow_mut(&mut engine.sink),
         engine.route.track(),
-        children,
+        RunChildren(children),
         locator.track(),
         initial,
     )
+}
+
+/// Adjacent children often share a deep style chain. Compute its digest
+/// once per group, but hash it for each child so sharing never affects the key.
+struct RunChildren<'a>(&'a [Pair<'a>]);
+
+impl Hash for RunChildren<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for group in self.0.chunk_by(|a, b| a.1 == b.1) {
+            let digest = typst_utils::hash128(&group[0].1);
+            for (content, _) in group {
+                content.hash(state);
+                digest.hash(state);
+            }
+        }
+    }
 }
 
 /// The internal implementation of `layout_page_run`.
@@ -83,10 +102,11 @@ fn layout_page_run_impl(
     traced: Tracked<Traced>,
     sink: TrackedMut<Sink>,
     route: Tracked<Route>,
-    children: &[Pair],
+    children: RunChildren,
     locator: Tracked<Locator>,
     initial: StyleChain,
 ) -> SourceResult<Vec<LayoutedPage>> {
+    let children = children.0;
     let introspector = Protected::from_raw(introspector);
     let link = LocatorLink::new(locator);
     let mut locator = Locator::link(&link).split();

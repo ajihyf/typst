@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet;
 use typst_library::diag::StrResult;
 use typst_library::foundations::{Content, Label, Selector};
 use typst_library::introspection::{
-    CounterQueryUpdates, DocumentPosition, ElementIntrospector,
+    CounterQueryUpdates, CounterState, DocumentPosition, ElementIntrospector,
     ElementIntrospectorBuilder, Introspector, Location, PagedPosition,
 };
 use typst_library::layout::{Frame, FrameItem, Point, Transform};
@@ -97,6 +97,14 @@ impl Introspector for PagedIntrospector {
 
     fn query_count_before(&self, selector: &Selector, end: Location) -> usize {
         self.elements.query_count_before(selector, end)
+    }
+
+    fn query_counter_at(
+        &self,
+        selector: &Selector,
+        end: Location,
+    ) -> Option<CounterState> {
+        self.elements.query_counter_at(selector, end)
     }
 
     fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates {

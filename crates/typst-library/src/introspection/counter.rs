@@ -619,15 +619,21 @@ impl CounterState {
         engine: &mut Engine,
         update: CounterUpdate,
     ) -> SourceResult<()> {
+        if let Err(func) = self.apply_static(update) {
+            *self = func
+                .call(engine, Context::none().track(), self.0.iter().copied())?
+                .cast()
+                .at(func.span())?;
+        }
+        Ok(())
+    }
+
+    /// Apply a set or step, returning functions to the caller for evaluation.
+    pub(super) fn apply_static(&mut self, update: CounterUpdate) -> Result<(), Func> {
         match update {
             CounterUpdate::Set(state) => *self = state,
             CounterUpdate::Step(level) => self.step(level, 1),
-            CounterUpdate::Func(func) => {
-                *self = func
-                    .call(engine, Context::none().track(), self.0.iter().copied())?
-                    .cast()
-                    .at(func.span())?
-            }
+            CounterUpdate::Func(func) => return Err(func),
         }
         Ok(())
     }
@@ -809,6 +815,11 @@ impl Introspect for CounterAtIntrospection {
     ) -> Self::Output {
         let Self(counter, loc, _) = self;
         let selector = counter.select(introspector, *loc);
+        if !counter.is_page()
+            && let Some(state) = introspector.query_counter_at(&selector, *loc)
+        {
+            return Ok(state);
+        }
         let sequence = sequence(counter, &selector, engine, introspector)?;
         let offset = introspector.query_count_before(&selector, *loc);
         let (mut state, page) = sequence[offset].clone();
