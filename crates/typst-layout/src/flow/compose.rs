@@ -1252,6 +1252,9 @@ fn find_in_frame_impl<T: NativeElement>(
     frame: &Frame,
     y_offset: Abs,
 ) {
+    if !frame.has_tags_or_links() {
+        return;
+    }
     for (pos, item) in frame.items() {
         let y = y_offset + pos.y;
         match item {

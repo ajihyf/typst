@@ -24,7 +24,7 @@ use typst_library::model::{
 use typst_library::routines::{Arenas, Pair, RealizationKind};
 use typst_library::text::{Costs, Lang, TextElem};
 use typst_library::{Library, World};
-use typst_utils::{LazyHash, Numeric, Protected, SliceExt};
+use typst_utils::{LazyHash, ManuallyHash, Numeric, Protected, SliceExt};
 
 use self::collect::{CollectedLinebreak, Item, Segment, SpanMapper, collect};
 use self::deco::{
@@ -48,7 +48,7 @@ pub fn layout_par(
     elem: &Packed<ParElem>,
     engine: &mut Engine,
     locator: Locator,
-    styles: StyleChain,
+    styles: &ManuallyHash<StyleChain>,
     region: Size,
     expand: bool,
     situation: ParSituation,
@@ -81,11 +81,12 @@ fn layout_par_impl(
     sink: TrackedMut<Sink>,
     route: Tracked<Route>,
     locator: Tracked<Locator>,
-    styles: StyleChain,
+    styles: &ManuallyHash<StyleChain>,
     region: Size,
     expand: bool,
     situation: ParSituation,
 ) -> SourceResult<Fragment> {
+    let styles = **styles;
     let introspector = Protected::from_raw(introspector);
     let link = LocatorLink::new(locator);
     let mut locator = Locator::link(&link).split();

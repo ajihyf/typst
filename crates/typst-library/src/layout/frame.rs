@@ -9,7 +9,7 @@ use typst_syntax::Span;
 use typst_utils::{LazyHash, Numeric};
 
 use crate::foundations::Label;
-use crate::introspection::{Location, Tag};
+use crate::introspection::{CounterUpdateElem, Location, Tag};
 use crate::layout::{Abs, Axes, Dir, FixedAlignment, Point, Size, Transform};
 use crate::model::Destination;
 use crate::text::TextItem;
@@ -31,16 +31,21 @@ pub struct Frame {
     ///
     /// Determines whether it is a boundary for gradient drawing.
     kind: FrameKind,
-    /// Whether this frame or any descendant frame carries editor metadata
-    /// ([`LineMetadata`], [`TableCellMetadata`], [`TextRunMetadata`], or
-    /// [`FlowAreaMetadata`]).
-    ///
-    /// Kept in existing struct padding so [`Frame::is_content_empty`] is O(1)
-    /// when [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is off.
-    has_editor_meta: bool,
+    /// Summary of this frame and its descendants. Fits in the byte used by
+    /// the editor metadata hint, including when editor metadata is disabled.
+    flags: FrameFlags,
     /// Optional non-visual layout metadata emitted when
     /// [`Feature::EditorMetadata`](crate::Feature::EditorMetadata) is enabled.
     editor_meta: Option<Arc<FrameEditorMeta>>,
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Default, Hash)]
+    struct FrameFlags: u8 {
+        const EDITOR_META = 1;
+        const TAGS_OR_LINKS = 2;
+        const COUNTER_UPDATE = 4;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,7 +232,7 @@ impl Frame {
             items: Arc::new(LazyHash::new(vec![])),
             content_hint: '\0',
             kind,
-            has_editor_meta: false,
+            flags: FrameFlags::empty(),
             editor_meta: None,
         }
     }
@@ -268,7 +273,7 @@ impl Frame {
 
     /// Attach non-visual visual-line layout metadata to this frame.
     pub fn set_line_meta(&mut self, meta: LineMetadata) {
-        self.has_editor_meta = true;
+        self.flags.insert(FrameFlags::EDITOR_META);
         self.editor_meta = Some(Arc::new(FrameEditorMeta::Line(meta)));
     }
 
@@ -282,7 +287,7 @@ impl Frame {
 
     /// Attach non-visual table cell layout metadata to this frame.
     pub fn set_table_cell_meta(&mut self, meta: TableCellMetadata) {
-        self.has_editor_meta = true;
+        self.flags.insert(FrameFlags::EDITOR_META);
         self.editor_meta = Some(Arc::new(FrameEditorMeta::TableCell(meta)));
     }
 
@@ -309,7 +314,7 @@ impl Frame {
 
     /// Attach non-visual shaped text run metadata to this frame.
     pub fn set_text_run_meta(&mut self, meta: TextRunMetadata) {
-        self.has_editor_meta = true;
+        self.flags.insert(FrameFlags::EDITOR_META);
         self.editor_meta = Some(Arc::new(FrameEditorMeta::TextRun(meta)));
     }
 
@@ -323,7 +328,7 @@ impl Frame {
 
     /// Attach non-visual flow area layout metadata to this frame.
     pub fn set_flow_area_meta(&mut self, meta: FlowAreaMetadata) {
-        self.has_editor_meta = true;
+        self.flags.insert(FrameFlags::EDITOR_META);
         self.editor_meta = Some(Arc::new(FrameEditorMeta::FlowArea(meta)));
     }
 
@@ -331,7 +336,7 @@ impl Frame {
     ///
     /// Short-circuits in O(1) when [`Self::has_editor_meta`] is `false`.
     pub fn contains_flow_area_meta(&self) -> bool {
-        if !self.has_editor_meta {
+        if !self.has_editor_meta() {
             return false;
         }
         if self.flow_area_meta().is_some() {
@@ -366,10 +371,11 @@ impl Frame {
                 }
             }
         }
-        self.has_editor_meta = self.editor_meta.is_some()
+        let any_meta = self.editor_meta.is_some()
             || self.items().any(|(_, item)| {
                 matches!(item, FrameItem::Group(group) if group.frame.has_editor_meta())
             });
+        self.flags.set(FrameFlags::EDITOR_META, any_meta);
     }
 
     /// Whether this frame directly carries editor metadata in its own slot.
@@ -379,7 +385,16 @@ impl Frame {
 
     /// Whether this frame or any descendant frame carries editor metadata.
     pub fn has_editor_meta(&self) -> bool {
-        self.has_editor_meta
+        self.flags.contains(FrameFlags::EDITOR_META)
+    }
+
+    /// Whether the frame or any descendant has a tag or internal link.
+    pub fn has_tags_or_links(&self) -> bool {
+        self.flags.contains(FrameFlags::TAGS_OR_LINKS)
+    }
+
+    pub(crate) fn has_counter_updates(&self) -> bool {
+        self.flags.contains(FrameFlags::COUNTER_UPDATE)
     }
 
     /// Sets the frame's hardness.
@@ -412,7 +427,7 @@ impl Frame {
     /// disabled, `has_editor_meta` is always `false`, so this reduces to an
     /// O(1) [`Self::is_empty`] check.
     pub fn is_content_empty(&self) -> bool {
-        self.is_empty() || (self.has_editor_meta && self.is_editor_meta_only())
+        self.is_empty() || (self.has_editor_meta() && self.is_editor_meta_only())
     }
 
     fn is_editor_meta_only(&self) -> bool {
@@ -497,9 +512,7 @@ impl Frame {
 
     /// Add an item at a position in the foreground.
     pub fn push(&mut self, pos: Point, item: FrameItem) {
-        if item.has_editor_meta() {
-            self.has_editor_meta = true;
-        }
+        self.flags |= item.flags();
         Arc::make_mut(&mut self.items).push((pos, item));
     }
 
@@ -513,9 +526,7 @@ impl Frame {
     {
         let sink = Arc::make_mut(&mut self.items);
         for (pos, item) in items {
-            if item.has_editor_meta() {
-                self.has_editor_meta = true;
-            }
+            self.flags |= item.flags();
             sink.push((pos, item));
         }
     }
@@ -537,9 +548,7 @@ impl Frame {
     /// This panics if the layer is greater than the number of layers present.
     #[track_caller]
     pub fn insert(&mut self, layer: usize, pos: Point, item: FrameItem) {
-        if item.has_editor_meta() {
-            self.has_editor_meta = true;
-        }
+        self.flags |= item.flags();
         Arc::make_mut(&mut self.items).insert(layer, (pos, item));
     }
 
@@ -556,16 +565,10 @@ impl Frame {
     where
         I: IntoIterator<Item = (Point, FrameItem)>,
     {
-        let mut any_meta = self.has_editor_meta;
         Arc::make_mut(&mut self.items).splice(
             0..0,
-            items.into_iter().inspect(|(_, item)| {
-                if item.has_editor_meta() {
-                    any_meta = true;
-                }
-            }),
+            items.into_iter().inspect(|(_, item)| self.flags |= item.flags()),
         );
-        self.has_editor_meta = any_meta;
     }
 
     /// Add a frame at a position in the background.
@@ -579,15 +582,16 @@ impl Frame {
 
     /// Filters out items in the frame in-place.
     pub fn retain(&mut self, mut filter: impl FnMut(&mut FrameItem) -> bool) {
-        let mut any_meta = self.editor_meta.is_some();
+        let mut flags = FrameFlags::empty();
+        flags.set(FrameFlags::EDITOR_META, self.editor_meta.is_some());
         Arc::make_mut(&mut self.items).retain_mut(|(_, item)| {
             let keep = filter(item);
-            if keep && item.has_editor_meta() {
-                any_meta = true;
+            if keep {
+                flags |= item.flags();
             }
             keep
         });
-        self.has_editor_meta = any_meta;
+        self.flags = flags;
     }
 
     /// Whether the given frame should be inlined.
@@ -606,9 +610,7 @@ impl Frame {
         if frame.items.is_empty() {
             return;
         }
-        if frame.has_editor_meta {
-            self.has_editor_meta = true;
-        }
+        self.flags |= frame.flags;
 
         // Try to just reuse the items.
         if pos.is_zero() && self.items.is_empty() {
@@ -658,7 +660,7 @@ impl Frame {
         } else {
             self.items = Arc::new(LazyHash::new(vec![]));
         }
-        self.has_editor_meta = false;
+        self.flags = FrameFlags::empty();
         self.editor_meta = None;
     }
 
@@ -720,7 +722,6 @@ impl Frame {
 
     /// Hide all content in the frame, but keep metadata.
     pub fn hide(&mut self) {
-        self.has_editor_meta = false;
         self.editor_meta = None;
         self.retain(|item| match item {
             FrameItem::Group(group) => {
@@ -913,8 +914,17 @@ pub enum FrameItem {
 }
 
 impl FrameItem {
-    fn has_editor_meta(&self) -> bool {
-        matches!(self, Self::Group(group) if group.frame.has_editor_meta)
+    fn flags(&self) -> FrameFlags {
+        match self {
+            Self::Group(group) => group.frame.flags,
+            Self::Tag(Tag::Start(elem, _)) if elem.is::<CounterUpdateElem>() => {
+                FrameFlags::TAGS_OR_LINKS | FrameFlags::COUNTER_UPDATE
+            }
+            Self::Tag(_) | Self::Link(Destination::Location(_), _) => {
+                FrameFlags::TAGS_OR_LINKS
+            }
+            _ => FrameFlags::empty(),
+        }
     }
 
     /// Whether this item is a wrapper group retained solely for
@@ -925,7 +935,7 @@ impl FrameItem {
             Self::Group(group)
                 if group.label.is_none()
                     && group.frame.content_hint == '\0'
-                    && group.frame.has_editor_meta =>
+                    && group.frame.has_editor_meta() =>
             {
                 let is_modifier_group = group.clip.is_some()
                     || !group.transform.is_identity()

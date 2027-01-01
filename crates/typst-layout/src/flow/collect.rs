@@ -20,7 +20,7 @@ use typst_library::model::ParElem;
 use typst_library::routines::Pair;
 use typst_library::text::TextElem;
 use typst_library::{Library, World};
-use typst_utils::{LazyHash, Protected, SliceExt};
+use typst_utils::{LazyHash, ManuallyHash, Protected, SliceExt, hash128};
 
 use super::{FlowMode, layout_multi_block, layout_single_block};
 use crate::inline::ParSituation;
@@ -75,13 +75,20 @@ impl<'a> Collector<'a, '_, '_> {
 
     /// Perform collection for block-level children.
     fn run_block(mut self) -> SourceResult<Vec<Child<'a>>> {
+        let mut last_styles: Option<ManuallyHash<StyleChain>> = None;
         for &(child, styles) in self.children {
             if let Some(elem) = child.to_packed::<TagElem>() {
                 self.output.push(Child::Tag(&elem.tag));
             } else if let Some(elem) = child.to_packed::<VElem>() {
                 self.v(elem, styles);
             } else if let Some(elem) = child.to_packed::<ParElem>() {
-                self.par(elem, styles)?;
+                // Most paragraphs share a deep chain. Pointer equality only
+                // controls reuse. The memoization key always hashes its value.
+                let hashed = match &last_styles {
+                    Some(chain) if **chain == styles => chain,
+                    _ => last_styles.insert(ManuallyHash::new(styles, hash128(&styles))),
+                };
+                self.par(elem, hashed)?;
             } else if let Some(elem) = child.to_packed::<BlockElem>() {
                 self.block(elem, styles);
             } else if let Some(elem) = child.to_packed::<PlaceElem>() {
@@ -159,7 +166,7 @@ impl<'a> Collector<'a, '_, '_> {
     fn par(
         &mut self,
         elem: &'a Packed<ParElem>,
-        styles: StyleChain<'a>,
+        styles: &ManuallyHash<StyleChain<'a>>,
     ) -> SourceResult<()> {
         let lines = crate::inline::layout_par(
             elem,
@@ -172,6 +179,7 @@ impl<'a> Collector<'a, '_, '_> {
         )?
         .into_frames();
 
+        let styles = **styles;
         let mut lines = lines;
         if let Some(line) = lines.last_mut() {
             if line.content_hint() == '\0' {

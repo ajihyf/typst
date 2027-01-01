@@ -14,8 +14,8 @@ use typst_utils::{LazyHash, NonZeroExt, singleton};
 use crate::diag::{StrResult, bail};
 use crate::foundations::{Content, Label, Repr, Selector};
 use crate::introspection::{
-    Count, CounterQueryUpdates, CounterState, CounterUpdate, DocumentPosition, Location,
-    Tag,
+    Count, Counter, CounterQueryUpdates, CounterState, CounterUpdate, DocumentPosition,
+    Location, PagedPosition, Tag,
 };
 use crate::model::Numbering;
 
@@ -56,13 +56,13 @@ pub trait Introspector: Send + Sync {
     /// memoization.
     fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates;
 
-    /// Track just the value of a non-page counter at this location. Changes
+    /// Track just the value of a counter at this location. Changes
     /// before a reset or after the location need not invalidate its page run.
     /// Return `None` if the target cannot project the value or any update
     /// needs the evaluation engine.
     fn query_counter_at(
         &self,
-        _selector: &Selector,
+        _counter: &Counter,
         _end: Location,
     ) -> Option<CounterState> {
         None
@@ -144,8 +144,8 @@ impl Introspector for EmptyIntrospector {
         0
     }
 
-    fn query_counter_at(&self, _: &Selector, _: Location) -> Option<CounterState> {
-        Some(CounterState::init(false))
+    fn query_counter_at(&self, counter: &Counter, _: Location) -> Option<CounterState> {
+        Some(CounterState::init(counter.is_page()))
     }
 
     fn query_counter_updates(&self, _: &Selector) -> CounterQueryUpdates {
@@ -221,7 +221,7 @@ pub struct ElementIntrospector<P> {
     /// across cached page runs reuse both the projected vector and its lazy
     /// hash in O(1).
     counter_queries: QueryCache<CounterQueryUpdates>,
-    /// Non-page counter values in document order, or `None` for function updates.
+    /// Simple counter values in document order, or `None` for dynamic updates.
     counter_states: QueryCache<Option<EcoVec<(usize, CounterState)>>>,
 }
 
@@ -447,37 +447,6 @@ impl<P> ElementIntrospector<P> {
         }
     }
 
-    /// Build the non-page counter's prefix states once per selector, then look
-    /// up each value in O(log N). A function anywhere in the sequence, even
-    /// after `end`, needs normal evaluation to preserve its diagnostics.
-    pub fn query_counter_at(
-        &self,
-        selector: &Selector,
-        end: Location,
-    ) -> Option<CounterState> {
-        let key = typst_utils::hash128(selector);
-        let states = if let Some(output) = self.counter_states.get(key) {
-            output
-        } else {
-            let mut state = CounterState::init(false);
-            let states = self
-                .query(selector)
-                .iter()
-                .map(|elem| {
-                    if let Some(update) = counter_update(elem) {
-                        state.apply_static(update).ok()?;
-                    }
-                    Some((self.elem_index(elem), state.clone()))
-                })
-                .collect::<Option<EcoVec<_>>>();
-            self.counter_states.insert(key, states.clone());
-            states
-        }?;
-        let end = self.loc_index(&end);
-        let n = states.partition_point(|&(idx, _)| idx <= end);
-        Some(if n == 0 { CounterState::init(false) } else { states[n - 1].1.clone() })
-    }
-
     /// Projects all elements matching `selector` into their counter updates,
     /// omitting element bodies and locations.
     ///
@@ -566,6 +535,53 @@ impl<P> ElementIntrospector<P> {
             .get(location)
             .cloned()
             .unwrap_or(usize::MAX..usize::MAX)
+    }
+}
+
+impl ElementIntrospector<PagedPosition> {
+    /// Cache prefix states per counter and locate each read in O(log N).
+    /// Functions anywhere in the sequence, even after `end`, require normal
+    /// evaluation to preserve their diagnostics.
+    pub fn query_counter_at(
+        &self,
+        counter: &Counter,
+        end: Location,
+    ) -> Option<CounterState> {
+        let key = typst_utils::hash128(counter);
+        let is_page = counter.is_page();
+        let states = if let Some(output) = self.counter_states.get(key) {
+            output
+        } else {
+            let mut state = CounterState::init(is_page);
+            let states = self
+                .query(&counter.selector())
+                .iter()
+                .map(|elem| {
+                    if let Some(update) = counter_update(elem) {
+                        // A page reset overwrites all preceding physical steps.
+                        // Other page updates need the full sequence.
+                        if is_page && !matches!(update, CounterUpdate::Set(_)) {
+                            return None;
+                        }
+                        state.apply_static(update).ok()?;
+                    }
+                    Some((self.elem_index(elem), state.clone()))
+                })
+                .collect::<Option<EcoVec<_>>>();
+            self.counter_states.insert(key, states.clone());
+            states
+        }?;
+        let end = self.loc_index(&end);
+        let n = states.partition_point(|&(idx, _)| idx <= end);
+        let last = states[..n].last();
+        let mut state =
+            last.map_or_else(|| CounterState::init(is_page), |(_, value)| value.clone());
+        if is_page {
+            let start = last.map_or(1, |&(idx, _)| self.get_pos_by_idx(idx).page.get());
+            let current = self.elems.get(end).map_or(1, |(_, pos)| pos.page.get());
+            state.step(NonZeroUsize::ONE, current.saturating_sub(start) as u64);
+        }
+        Some(state)
     }
 }
 

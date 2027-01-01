@@ -2235,6 +2235,38 @@ Ch2#footnote[Single fn2.]
     }
 
     #[test]
+    fn page_resets_isolate_later_runs_but_keep_physical_steps() {
+        let main = r#"#include "front.typ"
+#pagebreak()
+#hide[#counter(page).update(10)]
+#par[Body #context metadata(str(counter(page).get().first()))]
+#pagebreak()
+#par[More #context metadata(str(counter(page).get().first()))]
+"#;
+        let mut world = MultiFileWorld::new(
+            &[("main.typ", main), ("front.typ", "#counter(page).update(2)\nFront")],
+            Features::from_iter([Feature::EditorMetadata]),
+        );
+        let first = world.compile_paged();
+        assert_eq!(metadata_strings(&first), ["10", "11"]);
+        world.edit_source("front.typ", "2", "7");
+        let second = world.compile_paged();
+        assert_eq!(
+            second.pages().iter().map(|page| page.number).collect::<Vec<_>>(),
+            [7, 10, 11],
+        );
+        assert_eq!(metadata_strings(&second), ["10", "11"]);
+        assert!(std::ptr::eq(
+            page_inner_ptr(&first.pages()[2].frame),
+            page_inner_ptr(&second.pages()[2].frame),
+        ));
+        world.edit_source("main.typ", ".update(10)", ".step()");
+        assert_eq!(metadata_strings(&world.compile_paged()), ["9", "10"]);
+        world.edit_source("main.typ", ".step()", ".update(n => n + 5)");
+        assert_eq!(metadata_strings(&world.compile_paged()), ["13", "14"]);
+    }
+
+    #[test]
     fn counter_projection_covers_heading_figure_equation_page_label_and_custom_counters()
     {
         let main = r#"#set page(width: 300pt, height: 600pt, margin: 24pt)

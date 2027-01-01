@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet;
 use typst_library::diag::StrResult;
 use typst_library::foundations::{Content, Label, Selector};
 use typst_library::introspection::{
-    CounterQueryUpdates, CounterState, DocumentPosition, ElementIntrospector,
+    Counter, CounterQueryUpdates, CounterState, DocumentPosition, ElementIntrospector,
     ElementIntrospectorBuilder, Introspector, Location, PagedPosition,
 };
 use typst_library::layout::{Frame, FrameItem, Point, Transform};
@@ -99,12 +99,8 @@ impl Introspector for PagedIntrospector {
         self.elements.query_count_before(selector, end)
     }
 
-    fn query_counter_at(
-        &self,
-        selector: &Selector,
-        end: Location,
-    ) -> Option<CounterState> {
-        self.elements.query_counter_at(selector, end)
+    fn query_counter_at(&self, counter: &Counter, end: Location) -> Option<CounterState> {
+        self.elements.query_counter_at(counter, end)
     }
 
     fn query_counter_updates(&self, selector: &Selector) -> CounterQueryUpdates {
@@ -198,6 +194,9 @@ impl PagedIntrospectorBuilder {
                     self.elements.discover_tag(tag, to_pos(pos.transform(ts)));
                 }
                 FrameItem::Group(group) => {
+                    if !group.frame.has_tags_or_links() {
+                        continue;
+                    }
                     let ts = ts
                         .pre_concat(Transform::translate(pos.x, pos.y))
                         .pre_concat(group.transform);

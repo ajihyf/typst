@@ -241,26 +241,27 @@ impl Counter {
         introspector: Tracked<dyn Introspector + '_>,
         loc: Location,
     ) -> Selector {
-        let mut selector = select_where!(CounterUpdateElem, key => self.0.clone());
-
-        match &self.0 {
-            CounterKey::Page => {
-                // In bundle export, we only want the page counter updates in
-                // the current document.
-                if let Some(doc_location) = introspector.document(loc) {
-                    selector = Selector::Within {
-                        selector: Arc::new(selector),
-                        ancestor: Arc::new(doc_location.into()),
-                    };
-                }
+        let selector = self.selector();
+        if self.is_page()
+            && let Some(doc_location) = introspector.document(loc)
+        {
+            // In a bundle, scope page counter updates to the current document.
+            Selector::Within {
+                selector: Arc::new(selector),
+                ancestor: Arc::new(doc_location.into()),
             }
-            CounterKey::Selector(key) => {
-                selector = Selector::Or(eco_vec![selector, key.clone()]);
-            }
-            CounterKey::Str(_) => {}
+        } else {
+            selector
         }
+    }
 
-        selector
+    pub(super) fn selector(&self) -> Selector {
+        let updates = select_where!(CounterUpdateElem, key => self.0.clone());
+        if let CounterKey::Selector(key) = &self.0 {
+            Selector::Or(eco_vec![updates, key.clone()])
+        } else {
+            updates
+        }
     }
 
     /// Whether this is the page counter.
@@ -768,6 +769,9 @@ impl ManualPageCounter {
 
     /// Advance past a page.
     pub fn visit(&mut self, engine: &mut Engine, page: &Frame) -> SourceResult<()> {
+        if !page.has_counter_updates() {
+            return Ok(());
+        }
         for (_, item) in page.items() {
             match item {
                 FrameItem::Group(group) => self.visit(engine, &group.frame)?,
@@ -814,12 +818,10 @@ impl Introspect for CounterAtIntrospection {
         introspector: Tracked<dyn Introspector + '_>,
     ) -> Self::Output {
         let Self(counter, loc, _) = self;
-        let selector = counter.select(introspector, *loc);
-        if !counter.is_page()
-            && let Some(state) = introspector.query_counter_at(&selector, *loc)
-        {
+        if let Some(state) = introspector.query_counter_at(counter, *loc) {
             return Ok(state);
         }
+        let selector = counter.select(introspector, *loc);
         let sequence = sequence(counter, &selector, engine, introspector)?;
         let offset = introspector.query_count_before(&selector, *loc);
         let (mut state, page) = sequence[offset].clone();
