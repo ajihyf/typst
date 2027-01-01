@@ -96,7 +96,7 @@ impl<E: RequiredField<I>, const I: u8> RequiredFieldData<E, I> {
             get: |elem| Some((E::FIELD.get)(elem).clone().into_value()),
             get_with_styles: |elem, _| Some((E::FIELD.get)(elem).clone().into_value()),
             get_from_styles: |_| None,
-            materialize: |_, _| {},
+            materialize: None,
             eq: |a, b| (E::FIELD.get)(a) == (E::FIELD.get)(b),
         }
     }
@@ -123,7 +123,7 @@ impl<E: RequiredField<I>, const I: u8> RequiredFieldData<E, I> {
             get: |elem| Some((E::FIELD.get)(elem).clone().into_value()),
             get_with_styles: |elem, _| Some((E::FIELD.get)(elem).clone().into_value()),
             get_from_styles: |_| None,
-            materialize: |_, _| {},
+            materialize: None,
             eq: |a, b| (E::FIELD.get)(a) == (E::FIELD.get)(b),
         }
     }
@@ -179,7 +179,7 @@ impl<E: SynthesizedField<I>, const I: u8> SynthesizedFieldData<E, I> {
                 (E::FIELD.get)(elem).clone().map(|v| v.into_value())
             },
             get_from_styles: |_| None,
-            materialize: |_, _| {},
+            materialize: None,
             // Synthesized fields don't affect equality.
             eq: |_, _| true,
         }
@@ -233,7 +233,7 @@ impl<E: ExternalField<I>, const I: u8> ExternalFieldData<E, I> {
             get: |_| None,
             get_with_styles: |_, _| None,
             get_from_styles: |_| None,
-            materialize: |_, _| {},
+            materialize: None,
             eq: |_, _| true,
         }
     }
@@ -311,12 +311,10 @@ impl<E: SettableField<I>, const I: u8> SettableFieldData<E, I> {
             get_from_styles: |styles| {
                 Some(styles.get_cloned::<E, I>(Field::new()).into_value())
             },
-            materialize: |elem, properties| {
-                if !(E::FIELD.get)(elem).is_set() {
-                    let value = Property::resolve::<E, I>(properties.iter().copied());
-                    (E::FIELD.get_mut)(elem).set(value);
-                }
-            },
+            materialize: Some(|elem, properties| {
+                let value = Property::resolve::<E, I>(properties.iter().copied());
+                (E::FIELD.get_mut)(elem).set(value);
+            }),
             eq: |a, b| (E::FIELD.get)(a).as_option() == (E::FIELD.get)(b).as_option(),
         }
     }
@@ -427,7 +425,7 @@ impl<E: SettableProperty<I>, const I: u8> SettablePropertyData<E, I> {
             get_from_styles: |styles| {
                 Some(styles.get_cloned::<E, I>(Field::new()).into_value())
             },
-            materialize: |_, _| {},
+            materialize: None,
             eq: |_, _| true,
         }
     }

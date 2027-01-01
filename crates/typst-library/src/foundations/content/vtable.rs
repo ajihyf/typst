@@ -346,9 +346,9 @@ pub struct FieldVtable<T: 'static = RawContent> {
     pub(super) get_with_styles: unsafe fn(elem: &T, StyleChain) -> Option<Value>,
     /// Retrieves the field just from the styles.
     pub(super) get_from_styles: fn(StyleChain) -> Option<Value>,
-    /// Sets the field from the styles if it is currently unset. (Or merges
-    /// with the style data in case of a `Fold` field).
-    pub(super) materialize: unsafe fn(elem: &mut T, properties: &[&Property]),
+    /// Writes the resolved value of a stored, settable field.
+    /// Ghost fields accept set rules but have no storage.
+    pub(super) materialize: Option<unsafe fn(elem: &mut T, properties: &[&Property])>,
     /// Compares the field for equality.
     pub(super) eq: unsafe fn(a: &T, b: &T) -> bool,
 }
@@ -374,10 +374,15 @@ impl FieldHandle<&RawContent> {
 }
 
 impl FieldHandle<&mut RawContent> {
-    /// See [`FieldVtable::materialize`].
-    pub fn materialize(&mut self, properties: &[&Property]) {
+    /// Fetch the properties only for a field that still needs a value.
+    pub fn materialize<'a>(&mut self, properties: impl FnOnce() -> &'a [&'a Property]) {
+        let Some(set) = self.1.materialize else { return };
         // Safety: `Handle` has the invariant that the vtable is matching.
-        unsafe { (self.1.materialize)(self.0, properties) }
+        unsafe {
+            if !(self.1.has)(self.0) {
+                set(self.0, properties());
+            }
+        }
     }
 }
 

@@ -11,6 +11,7 @@ pub use self::vtable::{ContentVtable, FieldVtable};
 #[doc(inline)]
 pub use typst_macros::elem;
 
+use std::cell::LazyCell;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
 use std::iter::{self, Sum};
@@ -241,19 +242,20 @@ impl Content {
     /// Resolve all fields with the styles and save them in-place.
     pub fn materialize(&mut self, styles: StyleChain) {
         let elem = self.elem();
-        let fields = elem.vtable().fields;
-        if !fields.iter().any(|field| field.settable) {
-            return;
-        }
-
-        // Most properties in a deep chain belong to other elements. Filter
-        // them once while preserving the original, innermost-first ordering.
-        let properties: SmallVec<[&Property; 8]> =
-            styles.properties().filter(|property| property.is_of(elem)).collect();
-        for (id, field) in fields.iter().enumerate() {
-            if field.settable {
-                self.0.handle_mut().field(id as u8).unwrap().materialize(&properties);
-            }
+        // Filter once, in innermost-first order, and only if an unset field
+        // needs a value. Ghost fields accept set rules but store nothing.
+        let properties = LazyCell::new(|| {
+            styles
+                .properties()
+                .filter(|property| property.is_of(elem))
+                .collect::<SmallVec<[_; 8]>>()
+        });
+        for id in 0..elem.vtable().fields.len() {
+            self.0
+                .handle_mut()
+                .field(id as u8)
+                .unwrap()
+                .materialize(|| properties.as_slice());
         }
     }
 
